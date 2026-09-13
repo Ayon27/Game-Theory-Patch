@@ -1,0 +1,86 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Data and dataset downloads
+data/
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+*.rar
+*.npy
+*.npz
+
+# Model checkpoints and weights
+checkpoints/
+weights/
+*.pt
+*.pth
+*.ptl
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+
+# Logs and training outputs
+logs/
+*.log
+*.tlog
+*.logt
+*.out
+slurm-*.out
+slurm-*.err
+
+# Experiment results and matrices
+*payoff_matrix/
+*results/
+results/
+outputs/
+runs/
+wandb/
+lightning_logs/
+tests/
+
+# Generated figures and visual artifacts
+*.png
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.pdf
+*.svg
+
+# Text dumps and reports (allow requirements.txt)
+*.txt
+!requirements.txt
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+
+# Testing and coverage caches (keep test code tracked)
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editor and OS-specific files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

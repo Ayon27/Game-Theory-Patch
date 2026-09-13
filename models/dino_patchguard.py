@@ -1,0 +1,201 @@
+"""
+DINOv2 ViT Baseline (PatchGuard Architecture)
+=============================================
+Retained as the baseline expert in the defense pool.
+Uses a frozen or fine-tuned DINOv2 Vision Transformer feature extractor
+coupled with a spatial Transformer Discriminator.
+"""
+
+import math
+import re
+import timm
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def _attn_forward_wrapper(attn_obj):
+    def forward_impl(x, attn_mask=None):
+        B, N, C = x.shape
+        qkv = attn_obj.qkv(x).reshape(B, N, 3, attn_obj.num_heads, C // attn_obj.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        attn = (q @ k.transpose(-2, -1)) * attn_obj.scale
+        attn = attn.softmax(dim=-1)
+        attn = attn_obj.attn_drop(attn)
+        attn_obj.attn_map = attn
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = attn_obj.proj(x)
+        x = attn_obj.proj_drop(x)
+        return x
+    return forward_impl
+
+
+class DINOFeatureExtractor(nn.Module):
+    def __init__(self,
+                 hf_path: str = "vit_small_patch14_dinov2.lvd142m",
+                 feature_layer_indices: list = None,
+                 reg_layer_indices: list = None,
+                 image_size: int = 224,
+                 device: str = "cpu"):
+        super().__init__()
+        self.feature_layer_indices = feature_layer_indices or [12]
+        self.reg_layer_indices = reg_layer_indices or [6, 9, 12]
+
+        mean = [0.485, 0.456, 0.406]
+        std = [0.229, 0.224, 0.225]
+        self.register_buffer("mu", torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor(std).view(1, 3, 1, 1))
+
+        self.pretrained_model = timm.create_model(
+            hf_path,
+            pretrained=False,
+            num_classes=0,
+            img_size=image_size
+        )
+
+        self.embed_dim = len(self.feature_layer_indices) * self.pretrained_model.embed_dim
+        self.patch_size = self.pretrained_model.patch_embed.patch_size[0]
+        self.num_patches = (image_size // self.patch_size) ** 2
+        self.start_index = 1
+
+        indices = set(self.feature_layer_indices + self.reg_layer_indices)
+        for i in indices:
+            if i - 1 < len(self.pretrained_model.blocks):
+                self.pretrained_model.blocks[i - 1].attn.forward = _attn_forward_wrapper(
+                    self.pretrained_model.blocks[i - 1].attn
+                )
+
+    def forward(self, x: torch.Tensor, use_reg: bool = False):
+        x = (x - self.mu) / self.std
+        x = self.pretrained_model.patch_embed(x)
+        x = self.pretrained_model._pos_embed(x)
+        x = self.pretrained_model.patch_drop(x)
+        x = self.pretrained_model.norm_pre(x)
+
+        out = []
+        attention_weights = []
+
+        for idx, layer in enumerate(self.pretrained_model.blocks, start=1):
+            x = layer(x)
+            if idx in self.feature_layer_indices:
+                features_layer = self.pretrained_model.norm(x[:, self.start_index:, :])
+                out.append(features_layer)
+
+            if use_reg and idx in self.reg_layer_indices:
+                attention_map = layer.attn.attn_map
+                attention_weights.append(attention_map[:, :, 1:, 1:])
+
+            if idx == max(self.feature_layer_indices):
+                break
+
+        features = torch.cat(out, dim=-1)
+        return (features, attention_weights) if use_reg else (features, None)
+
+
+class AttentionBlock(nn.Module):
+    def __init__(self, embed_dim: int, hidden_dim: int, num_heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.layer_norm_1 = nn.LayerNorm(embed_dim)
+        self.attn = nn.MultiheadAttention(embed_dim, num_heads, dropout=dropout, batch_first=True)
+        self.linear = nn.Sequential(
+            nn.Linear(embed_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, embed_dim)
+        )
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        attn_out, _ = self.attn(x, x, x)
+        x = self.layer_norm_1(x + self.dropout1(attn_out))
+        x = x + self.dropout2(self.linear(x))
+        return x
+
+
+class DINODiscriminator(nn.Module):
+    def __init__(self, embed_dim: int, hidden_dim: int, num_patches: int, num_layers: int = 1, num_heads: int = 4, dropout: float = 0.2):
+        super().__init__()
+        self.transformer_encoder = nn.Sequential(
+            *[AttentionBlock(embed_dim, hidden_dim, num_heads, dropout=dropout) for _ in range(num_layers)]
+        )
+        self.output_layer = nn.Linear(embed_dim, 1)
+        self.positional_encodings = nn.Parameter(torch.randn(num_patches, embed_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.positional_encodings.unsqueeze(0)
+        x = self.transformer_encoder(x)
+        x = self.output_layer(x).squeeze(-1)
+        return x
+
+
+class DINOPatchGuard(nn.Module):
+    """
+    DINOv2 ViT + Transformer Discriminator Baseline Model.
+    Supports both patch-level anomaly scores and calibrated image-level logits.
+    """
+    def __init__(self,
+                 hf_path: str = 'vit_small_patch14_dinov2.lvd142m',
+                 image_size: int = 224,
+                 hidden_dim: int = 2048,
+                 dsc_layers: int = 1,
+                 dsc_heads: int = 4,
+                 mode: str = "both",
+                 device: str = "cpu"):
+        super().__init__()
+        self.mode = mode
+        self.device = device
+        self.feature_extractor = DINOFeatureExtractor(
+            hf_path=hf_path,
+            feature_layer_indices=[12],
+            reg_layer_indices=[6, 9, 12],
+            image_size=image_size,
+            device=device
+        )
+        embed_dim = self.feature_extractor.embed_dim
+        self.num_patches = self.feature_extractor.num_patches
+        self.patch_size = self.feature_extractor.patch_size
+        self.patches_per_side = int(math.isqrt(self.num_patches))
+
+        self.discriminator = DINODiscriminator(
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            num_patches=self.num_patches,
+            num_layers=dsc_layers,
+            num_heads=dsc_heads,
+            dropout=0.2
+        )
+
+        # Image classification linear head from top-k patch scores
+        self.image_head = nn.Linear(3, 2)
+
+    def set_mode(self, mode: str):
+        assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
+        self.mode = mode
+
+    def forward(self, x: torch.Tensor, use_reg: bool = False):
+        embeddings, attn_weights = self.feature_extractor(x, use_reg)
+        patch_scores = self.discriminator(embeddings)
+
+        # Image-level calibration: extract top-3 anomaly patches
+        topk_vals, _ = torch.topk(patch_scores, k=min(3, patch_scores.size(1)), dim=1)
+        logits = self.image_head(topk_vals)
+
+        if self.mode == "image":
+            return logits
+        elif self.mode == "patch":
+            return patch_scores
+        else:
+            return logits, patch_scores
+
+
+def build_dino_model(image_size: int = 224,
+                     mode: str = "both",
+                     device: str = "cpu") -> DINOPatchGuard:
+    """Builds and returns the DINOv2 baseline model."""
+    model = DINOPatchGuard(
+        image_size=image_size,
+        mode=mode,
+        device=device
+    )
+    return model.to(device)

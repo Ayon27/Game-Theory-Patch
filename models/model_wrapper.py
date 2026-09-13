@@ -1,0 +1,198 @@
+"""
+Unified Defense Expert Wrapper & Model Factory
+==============================================
+Standardizes model interfaces for both differentiable adversarial attacks
+and game-theoretic ensembling. Supports seamless switching between
+Image-level classification and Patch-level anomaly detection.
+"""
+
+import os
+import torch
+import torch.nn as nn
+from typing import Optional, Dict, Any
+
+from .wideresnetwithswish import build_diffusion_model
+from .wideresnetwithramp import build_ramp_model
+from .dino_patchguard import build_dino_model
+from datasets.utils import get_auc
+
+
+class ExpertWrapper(nn.Module):
+    """
+    Standardized wrapper around a defense expert.
+    Functions as a regular nn.Module with full autograd gradient support for attacks,
+    while offering high-level evaluation helpers for GaME.
+    """
+    def __init__(self,
+                 model_name: str,
+                 model: nn.Module,
+                 mode: str = "both",
+                 device: str = "cpu"):
+        super().__init__()
+        self.model_name = model_name
+        self.model = model
+        self.mode = mode
+        self.device = device
+        self.set_mode(mode)
+        self.to(device)
+
+    def set_mode(self, mode: str):
+        """Sets output mode: 'image', 'patch', or 'both'."""
+        assert mode in ["image", "patch", "both"], f"Invalid mode: {mode}"
+        self.mode = mode
+        if hasattr(self.model, "set_mode"):
+            self.model.set_mode(mode)
+
+    def forward(self, x: torch.Tensor):
+        """
+        Differentiable forward pass for both clean inference and attack gradient tracking.
+        Expects images in [0, 1].
+        """
+        return self.model(x.to(self.device))
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor):
+        """Inference method returning predictions without autograd graph."""
+        self.eval()
+        return self(x)
+
+    @torch.no_grad()
+    def evaluate_dataloader(self, data_loader, top_k: int = 3) -> Dict[str, float]:
+        """
+        Evaluates the model over an entire DataLoader.
+        Returns accuracy for 'image' mode, and AUROC for 'patch' mode.
+        """
+        self.eval()
+        total_samples = 0
+        correct_samples = 0
+
+        test_scores = []
+        test_labels = []
+        test_masks = []
+
+        for batch in data_loader:
+            images = batch[0].to(self.device)
+            labels = batch[1].to(self.device)
+            masks = batch[2].to(self.device)
+
+            if self.mode == "image":
+                logits = self(images)
+                preds = logits.argmax(dim=-1)
+                correct_samples += (preds == labels).sum().item()
+                total_samples += images.size(0)
+
+            elif self.mode == "patch":
+                patch_scores = self(images)
+                test_scores.append(patch_scores.cpu())
+                test_labels.append(labels.cpu())
+                test_masks.append(masks.cpu())
+
+            else:  # both
+                logits, patch_scores = self(images)
+                preds = logits.argmax(dim=-1)
+                correct_samples += (preds == labels).sum().item()
+                total_samples += images.size(0)
+                test_scores.append(patch_scores.cpu())
+                test_labels.append(labels.cpu())
+                test_masks.append(masks.cpu())
+
+        metrics = {}
+        if self.mode in ["image", "both"]:
+            acc = correct_samples / total_samples if total_samples > 0 else 0.0
+            metrics["accuracy"] = float(acc)
+
+        if self.mode in ["patch", "both"] and len(test_scores) > 0:
+            patches_per_side = getattr(self.model, "patches_per_side", 16)
+            img_auc, pix_auc = get_auc(
+                test_scores, test_labels, test_masks,
+                patches_per_side=patches_per_side,
+                top_k=top_k
+            )
+            metrics["image_auroc"] = float(img_auc)
+            metrics["pixel_auroc"] = float(pix_auc)
+
+        return metrics
+
+
+def load_model_weights(model: nn.Module, checkpoint_path: str, device: str = "cpu"):
+    """Robustly loads model state_dict handling various key prefixes."""
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}")
+
+    data = torch.load(checkpoint_path, map_location=device)
+    if isinstance(data, dict):
+        if "model_state_dict" in data:
+            raw_sd = data["model_state_dict"]
+        elif "state_dict" in data:
+            raw_sd = data["state_dict"]
+        else:
+            raw_sd = data
+    else:
+        raw_sd = data
+
+    clean_sd = {}
+    for k, v in raw_sd.items():
+        clean_k = k
+        for prefix in ["module.", "model.", "expert."]:
+            if clean_k.startswith(prefix):
+                clean_k = clean_k[len(prefix):]
+        clean_sd[clean_k] = v
+
+    model.load_state_dict(clean_sd, strict=False)
+    print(f"Loaded weights into {model.__class__.__name__} from {checkpoint_path}")
+
+
+def get_model(model_name: str,
+              mode: str = "both",
+              num_classes: int = 2,
+              image_size: int = 224,
+              device: str = "cpu",
+              checkpoint_path: Optional[str] = None) -> ExpertWrapper:
+    """
+    Factory function to instantiate, optionally load, and wrap any defense model.
+    Supported model names:
+      - 'diffusion': WideResNet-28-10 with Swish
+      - 'ramp': WideResNet-28-10 with ReLU/Ramp
+      - 'dino': DINOv2 ViT + Transformer Discriminator baseline
+    """
+    model_name = model_name.lower()
+    patches_per_side = image_size // 14  # default patch size 14
+
+    if model_name in ["diffusion", "wrn_swish", "wrn"]:
+        base_model = build_diffusion_model(
+            num_classes=num_classes,
+            patches_per_side=patches_per_side,
+            mode=mode,
+            device=device
+        )
+        display_name = "Diffusion"
+
+    elif model_name in ["ramp", "wrn_ramp"]:
+        base_model = build_ramp_model(
+            num_classes=num_classes,
+            patches_per_side=patches_per_side,
+            mode=mode,
+            device=device
+        )
+        display_name = "RAMP"
+
+    elif model_name in ["dino", "patchguard"]:
+        base_model = build_dino_model(
+            image_size=image_size,
+            mode=mode,
+            device=device
+        )
+        display_name = "DINO-PatchGuard"
+
+    else:
+        raise ValueError(f"Unknown model_name '{model_name}'. Must be 'diffusion', 'ramp', or 'dino'.")
+
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        load_model_weights(base_model, checkpoint_path, device=device)
+
+    return ExpertWrapper(
+        model_name=display_name,
+        model=base_model,
+        mode=mode,
+        device=device
+    )
