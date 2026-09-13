@@ -167,6 +167,7 @@ def train_diffusion_model(model: DiffusionUNet,
 
     for epoch in range(1, epochs + 1):
         total_loss = 0.0
+        total_batches = 0
         for batch in dataloader:
             images = batch[0].to(device)
             optimizer.zero_grad()
