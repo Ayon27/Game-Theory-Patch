@@ -255,6 +255,10 @@ def run_adversarial_training(config: dict):
                 force_generate=force_diff_gen,
                 device=device
             )
+            import gc
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     unsup_fraction = config.get("unsup_fraction", 0.7)
     if aux_data_filename is not None and os.path.exists(aux_data_filename):
@@ -352,4 +356,15 @@ def run_adversarial_training(config: dict):
 
     elapsed = time.time() - start_time
     print(f"\nTraining completed in {elapsed / 60:.2f} minutes.")
-    return save_path_wa if wa_helper is not None else save_path_last
+    res_path = save_path_wa if wa_helper is not None else save_path_last
+
+    del expert_wrapper
+    del train_loader, test_loader
+    if wa_helper is not None:
+        del wa_helper
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return res_path

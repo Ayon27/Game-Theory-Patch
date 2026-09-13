@@ -78,6 +78,8 @@ def main():
             print(f"ERROR: Training failed for class '{cls}': {e}")
             failed.append((cls, str(e)))
 
+        import gc
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 

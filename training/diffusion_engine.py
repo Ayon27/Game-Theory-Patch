@@ -316,6 +316,15 @@ def ensure_diffusion_aux_pool(dataset_name: str,
             device=device
         )
 
+    # 4. Completely free Diffusion generator from VRAM before classifier training
+    if 'model' in locals():
+        del model
+    if 'diffusion' in locals():
+        del diffusion
+    if 'train_loader' in locals():
+        del train_loader
+    import gc
+    gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
