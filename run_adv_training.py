@@ -55,7 +55,7 @@ def main():
 
     print("\n" + "=" * 75)
     print(f"BATCH ADVERSARIAL TRAINING PLAN")
-    print(f"Dataset: {dataset.upper()} | Model: {config.get('model_name', 'diffusion').upper()}")
+    print(f"Dataset: {dataset.upper()} | Model: {config.get('model_name', 'wrn').upper()} | Training Type: {config.get('training_type', 'diffusion').upper()}")
     print(f"Total Classes ({len(target_classes)}): {target_classes}")
     print(f"Epochs: {config.get('epochs', 100)} | Batch Size: {config.get('batch_size', 16)} | Eps: {config.get('epsilon', 8/255)*255:.1f}/255")
     print("=" * 75 + "\n")

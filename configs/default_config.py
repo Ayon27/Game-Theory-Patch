@@ -42,7 +42,8 @@ DEFAULT_CONFIG = {
     "seed": 42,                            # Global deterministic seed
 
     # ─── Model & Task Formulation ───
-    "model_name": "diffusion",             # 'diffusion', 'ramp', 'dino' (baseline)
+    "model_name": "wrn",                   # Architecture: 'wrn', 'cait', 'dino'
+    "training_type": "diffusion",          # Adversarial training type: 'diffusion', 'ramp'
     "mode": "both",                        # 'image' (2-class logits), 'patch' (patch scores), or 'both'
     "num_classes": 2,                      # Binary anomaly classification: 0=normal, 1=anomaly
     "patch_size": 14,                      # Patch size (14x14 -> 16x16 = 256 patches at 224x224)
@@ -136,7 +137,9 @@ def add_common_cli_arguments(parser):
 
     # Model & Mode
     parser.add_argument("--model_name", type=str, default=DEFAULT_CONFIG["model_name"],
-                        choices=["diffusion", "ramp", "dino"], help="Target model architecture.")
+                        help="Target model architecture (e.g. 'wrn', 'cait', 'dino').")
+    parser.add_argument("--training_type", type=str, default=DEFAULT_CONFIG["training_type"],
+                        choices=["diffusion", "ramp"], help="Adversarial training type ('diffusion' or 'ramp').")
     parser.add_argument("--mode", type=str, default=DEFAULT_CONFIG["mode"],
                         choices=["image", "patch", "both"],
                         help="Output formulation: 'image' (logits), 'patch' (spatial scores), 'both'.")

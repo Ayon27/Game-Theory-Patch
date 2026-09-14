@@ -277,7 +277,8 @@ def run_adversarial_training(config: dict):
     device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
     dataset_name = config.get("dataset", "visa").lower()
     class_name = config.get("class_name", "candle").lower()
-    model_name = config.get("model_name", "diffusion").lower()
+    model_name = config.get("model_name", "wrn").lower()
+    training_type = config.get("training_type", "diffusion").lower()
     mode = config.get("mode", "both")
     image_size = config.get("image_size", 224)
     epochs = config.get("epochs", 100)
@@ -295,12 +296,13 @@ def run_adversarial_training(config: dict):
     checkpoint_dir = config.get("checkpoint_dir", "./checkpoints")
     patch_size = config.get("patch_size", 14)
 
-    os.makedirs(checkpoint_dir, exist_ok=True)
-    save_path_last = os.path.join(checkpoint_dir, f"{model_name}_{dataset_name}_{class_name}_last.pth")
-    save_path_wa = os.path.join(checkpoint_dir, f"{model_name}_{dataset_name}_{class_name}_wa.pth")
+    save_dir = os.path.join(checkpoint_dir, training_type, model_name)
+    os.makedirs(save_dir, exist_ok=True)
+    save_path_last = os.path.join(save_dir, f"{dataset_name}_{class_name}_last.pth")
+    save_path_wa = os.path.join(save_dir, f"{dataset_name}_{class_name}_wa.pth")
 
     print("=" * 75)
-    print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ON {dataset_name.upper()} ({class_name})")
+    print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ({training_type.upper()}) ON {dataset_name.upper()} ({class_name})")
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
     print(f"Mode: {mode} | Batch Size: {batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
@@ -319,7 +321,7 @@ def run_adversarial_training(config: dict):
         if os.path.exists(potential_aux) and not force_diff_gen:
             aux_data_filename = potential_aux
             print(f"Auto-detected auxiliary diffusion pool: {aux_data_filename}")
-        elif auto_generate_diff and (model_name == "diffusion" or config.get("unsup_fraction", 0) > 0):
+        elif auto_generate_diff and (training_type == "diffusion" or config.get("unsup_fraction", 0) > 0):
             print(f"\n[Auto-Diffusion Integration] Auxiliary pool not found. Triggering Diffusion generation for {dataset_name}/{class_name}...")
             from training.diffusion_engine import ensure_diffusion_aux_pool
             aux_data_filename = ensure_diffusion_aux_pool(
@@ -363,6 +365,7 @@ def run_adversarial_training(config: dict):
     # 2. Build Model
     expert_wrapper = get_model(
         model_name=model_name,
+        training_type=training_type,
         mode=mode,
         num_classes=config.get("num_classes", 2),
         image_size=image_size,
