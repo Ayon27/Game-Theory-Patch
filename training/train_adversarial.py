@@ -275,6 +275,10 @@ def run_adversarial_training(config: dict):
     Supports both DM-Improves-AT (TRADES + WA) and standard PGD-AT.
     """
     device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available() and "cuda" in str(device):
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     dataset_name = config.get("dataset", "visa").lower()
     class_name = config.get("class_name", "candle").lower()
     model_name = config.get("model_name", "wrn").lower()
@@ -424,9 +428,6 @@ def run_adversarial_training(config: dict):
                 use_amp=use_amp,
                 amp_dtype=amp_dtype
             )
-            # Calibrate BatchNorm on WA shadow model at epoch end
-            if wa_helper is not None:
-                wa_helper.update_bn(train_loader, device=device)
         else:
             epoch_loss = train_epoch_pgd_at(
                 model=expert_wrapper,
@@ -455,6 +456,7 @@ def run_adversarial_training(config: dict):
             torch.save(expert_wrapper.model.state_dict(), save_path_last)
             print(f"Saved standard model checkpoint to {save_path_last}")
             if wa_helper is not None:
+                wa_helper.update_bn(train_loader, device=device)
                 torch.save(wa_helper.get_model().model.state_dict(), save_path_wa)
                 print(f"Saved WA (Weight Averaged) model checkpoint to {save_path_wa}")
 

@@ -108,7 +108,9 @@ def get_dataloader(dataset_name: str,
             batch_size=train_batch_size,
             shuffle=True,
             num_workers=num_workers,
-            pin_memory=torch.cuda.is_available()
+            pin_memory=torch.cuda.is_available(),
+            persistent_workers=(num_workers > 0),
+            prefetch_factor=2 if num_workers > 0 else None
         )
 
     test_loader = DataLoader(

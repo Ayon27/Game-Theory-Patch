@@ -37,7 +37,7 @@ DEFAULT_CONFIG = {
     "image_size": 224,                     # Default spatial resolution (224x224)
     "train_batch_size": 16,                # Batch size for training
     "test_batch_size": 16,                 # Batch size for testing
-    "num_workers": 2,                      # Dataloader worker subprocesses
+    "num_workers": 8,                      # Dataloader worker subprocesses
     "samples": -1,                         # Max test samples (-1 for full test set)
     "seed": 42,                            # Global deterministic seed
 
@@ -60,12 +60,12 @@ DEFAULT_CONFIG = {
     "ls": 0.1,                             # Label smoothing parameter
     "clip_grad": 1.0,                      # Gradient clipping max norm
     "adv_train": True,                     # Enable adversarial training (PGD-AT / TRADES)
-    "step_train": 50,                      # PGD attack steps during training
+    "step_train": 10,                      # PGD attack steps during training (DM-Improves-AT standard: 10)
     "epsilon_train": 8.0 / 255.0,          # Perturbation budget for training (8/255)
     "use_pseudo_anomaly": True,            # Generate synthetic pseudo-anomalies during training
     "use_amp": True if torch.cuda.is_available() else False, # Enable Native Mixed Precision (AMP)
     "amp_dtype": "bfloat16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "float16",
-    "gradient_checkpointing": True,        # Enable gradient checkpointing on WideResNet
+    "gradient_checkpointing": False,       # Disable gradient checkpointing on modern high-VRAM GPUs (A100/V100/RTX4090)
     "save_checkpoint_interval": 20,        # Epoch interval for saving intermediate checkpoints
     "checkpoint_dir": str(CHECKPOINT_DIR), # Output path for saving trained models
 
@@ -176,6 +176,9 @@ def add_common_cli_arguments(parser):
                         help="Directory for saving or loading checkpoints.")
     parser.add_argument("--no_adv_train", action="store_false", dest="adv_train", default=True,
                         help="Disable adversarial training (train clean model only).")
+    parser.add_argument("--gradient_checkpointing", action="store_true",
+                        default=DEFAULT_CONFIG["gradient_checkpointing"],
+                        help="Enable gradient checkpointing to save VRAM on low-memory GPUs.")
     parser.add_argument("--attack_type", type=str, default=DEFAULT_CONFIG["attack_type"],
                         choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"],
                         help="Specific attack type to evaluate.")
