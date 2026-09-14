@@ -9,6 +9,7 @@ Image-level classification and Patch-level anomaly detection.
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from typing import Optional, Dict, Any
 
 from .wideresnetwithswish import build_diffusion_model
@@ -27,12 +28,14 @@ class ExpertWrapper(nn.Module):
                  model_name: str,
                  model: nn.Module,
                  mode: str = "both",
-                 device: str = "cpu"):
+                 device: str = "cpu",
+                 target_size: Optional[int] = None):
         super().__init__()
         self.model_name = model_name
         self.model = model
         self.mode = mode
         self.device = device
+        self.target_size = target_size
         self.set_mode(mode)
         self.to(device)
 
@@ -46,9 +49,12 @@ class ExpertWrapper(nn.Module):
     def forward(self, x: torch.Tensor):
         """
         Differentiable forward pass for both clean inference and attack gradient tracking.
-        Expects images in [0, 1].
+        Expects images in [0, 1]. Automatically resizes to target_size if specified.
         """
-        return self.model(x.to(self.device))
+        x = x.to(self.device)
+        if self.target_size is not None and (x.shape[-2] != self.target_size or x.shape[-1] != self.target_size):
+            x = F.interpolate(x, size=(self.target_size, self.target_size), mode="bilinear", align_corners=False)
+        return self.model(x)
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor):
@@ -147,34 +153,40 @@ def get_model(model_name: str,
               num_classes: int = 2,
               image_size: int = 224,
               device: str = "cpu",
+              gradient_checkpointing: bool = True,
               checkpoint_path: Optional[str] = None) -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
     Supported model names:
-      - 'diffusion': WideResNet-28-10 with Swish
-      - 'ramp': WideResNet-28-10 with ReLU/Ramp
+      - 'diffusion': WideResNet-28-10 with Swish (target_size=32)
+      - 'ramp': WideResNet-28-10 with ReLU/Ramp (target_size=32)
       - 'dino': DINOv2 ViT + Transformer Discriminator baseline
     """
     model_name = model_name.lower()
     patches_per_side = image_size // 14  # default patch size 14
+    target_size = None
 
     if model_name in ["diffusion", "wrn_swish", "wrn"]:
         base_model = build_diffusion_model(
             num_classes=num_classes,
             patches_per_side=patches_per_side,
             mode=mode,
+            gradient_checkpointing=gradient_checkpointing,
             device=device
         )
         display_name = "Diffusion"
+        target_size = 32
 
     elif model_name in ["ramp", "wrn_ramp"]:
         base_model = build_ramp_model(
             num_classes=num_classes,
             patches_per_side=patches_per_side,
             mode=mode,
+            gradient_checkpointing=gradient_checkpointing,
             device=device
         )
         display_name = "RAMP"
+        target_size = 32
 
     elif model_name in ["dino", "patchguard"]:
         base_model = build_dino_model(
@@ -183,6 +195,7 @@ def get_model(model_name: str,
             device=device
         )
         display_name = "DINO-PatchGuard"
+        target_size = None
 
     else:
         raise ValueError(f"Unknown model_name '{model_name}'. Must be 'diffusion', 'ramp', or 'dino'.")
@@ -194,5 +207,6 @@ def get_model(model_name: str,
         model_name=display_name,
         model=base_model,
         mode=mode,
-        device=device
+        device=device,
+        target_size=target_size
     )

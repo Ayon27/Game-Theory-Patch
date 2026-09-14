@@ -10,6 +10,7 @@ import os
 import time
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
@@ -35,14 +36,20 @@ def train_epoch_trades(model,
                        label_smoothing: float = 0.1,
                        clip_grad: float = 1.0,
                        mode: str = "both",
-                       patch_size: int = 14):
+                       patch_size: int = 14,
+                       scaler=None,
+                       use_amp: bool = False,
+                       amp_dtype=torch.bfloat16):
     """
     Runs one training epoch using the DM-Improves-AT TRADES + Weight Averaging recipe.
+    Uses 32x32 image interpolation for WideResNet, native AMP, and decoupled backpropagation.
     """
     model.train()
     total_loss = 0.0
     total_samples = 0
     step = global_step
+    use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
+    model_size = getattr(model, "target_size", None)
 
     for batch in train_loader:
         clean_images = batch[0].to(device)
@@ -50,56 +57,90 @@ def train_epoch_trades(model,
         is_aux = batch[4].to(device) if len(batch) >= 5 else torch.zeros(clean_images.size(0), dtype=torch.long, device=device)
         bs = clean_images.size(0)
 
+        # Pre-resize images for WideResNet (e.g. 32x32) while preserving 224x224 mask details
+        if model_size is not None and (clean_images.shape[-1] != model_size or clean_images.shape[-2] != model_size):
+            clean_in = F.interpolate(clean_images, size=(model_size, model_size), mode="bilinear", align_corners=False)
+        else:
+            clean_in = clean_images
+
         # 1. Normal Samples TRADES
         norm_labels = torch.zeros(bs, dtype=torch.long, device=device)
         norm_masks = torch.zeros(bs, (224 // patch_size)**2, device=device)
-        loss_norm, m_norm = trades_loss(
-            model=model,
-            x_natural=clean_images,
-            y=norm_labels,
-            masks=norm_masks,
-            step_size=2.0 / 255.0,
-            epsilon=epsilon_train,
-            perturb_steps=step_train,
-            beta=beta,
-            label_smoothing=label_smoothing,
-            mode=mode
-        )
 
-        # 2. Pseudo-Anomalies TRADES
+        optimizer.zero_grad()
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+            loss_norm, m_norm = trades_loss(
+                model=model,
+                x_natural=clean_in,
+                y=norm_labels,
+                masks=norm_masks,
+                step_size=2.0 / 255.0,
+                epsilon=epsilon_train,
+                perturb_steps=step_train,
+                beta=beta,
+                label_smoothing=label_smoothing,
+                mode=mode
+            )
+            scaled_norm = 0.5 * loss_norm
+
+        if use_scaler:
+            scaler.scale(scaled_norm).backward()
+        else:
+            scaled_norm.backward()
+        norm_loss_val = float(loss_norm.item())
+        del loss_norm, scaled_norm
+
+        # 2. Pseudo-Anomalies TRADES (synthesize on 224x224, then resize image for model)
         aug_images, aug_masks = anomaly_generator(clean_images, foreground_masks)
         aug_images = aug_images.to(device)
         aug_masks = aug_masks.to(device)
         patch_masks = label_patch(patchify(aug_masks, patch_size=patch_size)).to(device)
         anom_labels = torch.ones(bs, dtype=torch.long, device=device)
 
-        loss_anom, m_anom = trades_loss(
-            model=model,
-            x_natural=aug_images,
-            y=anom_labels,
-            masks=patch_masks,
-            step_size=2.0 / 255.0,
-            epsilon=epsilon_train,
-            perturb_steps=step_train,
-            beta=beta,
-            label_smoothing=label_smoothing,
-            mode=mode
-        )
+        if model_size is not None and (aug_images.shape[-1] != model_size or aug_images.shape[-2] != model_size):
+            aug_in = F.interpolate(aug_images, size=(model_size, model_size), mode="bilinear", align_corners=False)
+        else:
+            aug_in = aug_images
 
-        batch_loss = 0.5 * (loss_norm + loss_anom)
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+            loss_anom, m_anom = trades_loss(
+                model=model,
+                x_natural=aug_in,
+                y=anom_labels,
+                masks=patch_masks,
+                step_size=2.0 / 255.0,
+                epsilon=epsilon_train,
+                perturb_steps=step_train,
+                beta=beta,
+                label_smoothing=label_smoothing,
+                mode=mode
+            )
+            scaled_anom = 0.5 * loss_anom
 
-        optimizer.zero_grad()
-        batch_loss.backward()
-        if clip_grad > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-        optimizer.step()
+        if use_scaler:
+            scaler.scale(scaled_anom).backward()
+            if clip_grad > 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            scaled_anom.backward()
+            if clip_grad > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+            optimizer.step()
+
+        anom_loss_val = float(loss_anom.item())
+        del loss_anom, scaled_anom
+
+        batch_loss = 0.5 * (norm_loss_val + anom_loss_val)
 
         # Update Weight Averaging shadow model
         if wa_helper is not None:
             wa_helper.update(model, step=step)
         step += 1
 
-        total_loss += batch_loss.item() * bs
+        total_loss += batch_loss * bs
         total_samples += bs
 
     avg_loss = total_loss / total_samples if total_samples > 0 else 0.0
@@ -117,25 +158,36 @@ def train_epoch_pgd_at(model,
                        adv_train: bool = True,
                        clip_grad: float = 1.0,
                        mode: str = "both",
-                       patch_size: int = 14):
+                       patch_size: int = 14,
+                       scaler=None,
+                       use_amp: bool = False,
+                       amp_dtype=torch.bfloat16):
     """
     Runs one training epoch using standard PGD min-max adversarial training.
+    Uses 32x32 image interpolation for WideResNet, native AMP, and decoupled backpropagation.
     """
     model.train()
     total_loss = 0.0
     total_samples = 0
+    use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
+    model_size = getattr(model, "target_size", None)
 
     for batch in train_loader:
         clean_images = batch[0].to(device)
         foreground_masks = batch[3].to(device)
         bs = clean_images.size(0)
 
+        if model_size is not None and (clean_images.shape[-1] != model_size or clean_images.shape[-2] != model_size):
+            clean_in = F.interpolate(clean_images, size=(model_size, model_size), mode="bilinear", align_corners=False)
+        else:
+            clean_in = clean_images
+
         # 1. Normal samples branch
-        normal_batches = [clean_images]
+        normal_batches = [clean_in]
         if adv_train:
             adv_normal = generate_pgd_adversarial(
                 model=model,
-                images=clean_images,
+                images=clean_in,
                 labels=torch.zeros(bs, dtype=torch.long, device=device),
                 masks=torch.zeros(bs, (224 // patch_size)**2, device=device),
                 epsilon=epsilon_train,
@@ -144,12 +196,23 @@ def train_epoch_pgd_at(model,
             )
             normal_batches.append(adv_normal)
 
-        batch_loss = 0.0
+        norm_weight = 0.5 / len(normal_batches)
+        batch_loss_val = 0.0
+
+        optimizer.zero_grad()
         for imgs in normal_batches:
-            outputs = model(imgs)
-            norm_labels = torch.zeros(bs, dtype=torch.long, device=device)
-            norm_patch_masks = torch.zeros(bs, (224 // patch_size)**2, device=device)
-            batch_loss = batch_loss + criterion(outputs, norm_labels, norm_patch_masks)
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                outputs = model(imgs)
+                norm_labels = torch.zeros(bs, dtype=torch.long, device=device)
+                norm_patch_masks = torch.zeros(bs, (224 // patch_size)**2, device=device)
+                sub_loss = criterion(outputs, norm_labels, norm_patch_masks) * norm_weight
+
+            if use_scaler:
+                scaler.scale(sub_loss).backward()
+            else:
+                sub_loss.backward()
+            batch_loss_val += sub_loss.item()
+            del outputs, sub_loss
 
         # 2. Pseudo-anomalous samples branch
         aug_images, aug_masks = anomaly_generator(clean_images, foreground_masks)
@@ -157,11 +220,16 @@ def train_epoch_pgd_at(model,
         aug_masks = aug_masks.to(device)
         patch_masks = label_patch(patchify(aug_masks, patch_size=patch_size)).to(device)
 
-        anomaly_batches = [aug_images]
+        if model_size is not None and (aug_images.shape[-1] != model_size or aug_images.shape[-2] != model_size):
+            aug_in = F.interpolate(aug_images, size=(model_size, model_size), mode="bilinear", align_corners=False)
+        else:
+            aug_in = aug_images
+
+        anomaly_batches = [aug_in]
         if adv_train:
             adv_anom = generate_pgd_adversarial(
                 model=model,
-                images=aug_images,
+                images=aug_in,
                 labels=torch.ones(bs, dtype=torch.long, device=device),
                 masks=patch_masks,
                 epsilon=epsilon_train,
@@ -170,18 +238,32 @@ def train_epoch_pgd_at(model,
             )
             anomaly_batches.append(adv_anom)
 
+        anom_weight = 0.5 / len(anomaly_batches)
         for imgs in anomaly_batches:
-            outputs = model(imgs)
-            anom_labels = torch.ones(bs, dtype=torch.long, device=device)
-            batch_loss = batch_loss + criterion(outputs, anom_labels, patch_masks)
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                outputs = model(imgs)
+                anom_labels = torch.ones(bs, dtype=torch.long, device=device)
+                sub_loss = criterion(outputs, anom_labels, patch_masks) * anom_weight
 
-        optimizer.zero_grad()
-        batch_loss.backward()
-        if clip_grad > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-        optimizer.step()
+            if use_scaler:
+                scaler.scale(sub_loss).backward()
+            else:
+                sub_loss.backward()
+            batch_loss_val += sub_loss.item()
+            del outputs, sub_loss
 
-        total_loss += batch_loss.item() * bs
+        if use_scaler:
+            if clip_grad > 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            if clip_grad > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+            optimizer.step()
+
+        total_loss += batch_loss_val * bs
         total_samples += bs
 
     return total_loss / total_samples if total_samples > 0 else 0.0
@@ -284,7 +366,8 @@ def run_adversarial_training(config: dict):
         mode=mode,
         num_classes=config.get("num_classes", 2),
         image_size=image_size,
-        device=device
+        device=device,
+        gradient_checkpointing=config.get("gradient_checkpointing", True)
     )
 
     # 3. Setup Optimizer with parameter grouping (0 decay on BN)
@@ -297,11 +380,23 @@ def run_adversarial_training(config: dict):
     scheduler = CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
     anomaly_generator = AnomalyGenerator(dataset_name=dataset_name, class_name=class_name)
 
-    # 4. Setup Weight Averaging (WA) for DM-Improves-AT
+    # 4. Setup AMP & Scaler (Native Mixed Precision)
+    use_amp = config.get("use_amp", True) and ("cuda" in str(device))
+    amp_dtype_str = config.get("amp_dtype", "bfloat16")
+    if amp_dtype_str == "bfloat16" and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = torch.float16
+    scaler = torch.amp.GradScaler('cuda', enabled=(use_amp and amp_dtype == torch.float16))
+
+    if use_amp:
+        print(f"Native Mixed Precision Active: AMP ({'BF16' if amp_dtype == torch.bfloat16 else 'FP16'})")
+
+    # 5. Setup Weight Averaging (WA) for DM-Improves-AT
     wa_helper = WeightAveraging(expert_wrapper, tau=tau) if training_mode == "trades" else None
     criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing)
 
-    # 5. Training Loop
+    # 6. Training Loop
     start_time = time.time()
     global_step = 0
 
@@ -321,7 +416,10 @@ def run_adversarial_training(config: dict):
                 label_smoothing=label_smoothing,
                 clip_grad=clip_grad,
                 mode=mode,
-                patch_size=patch_size
+                patch_size=patch_size,
+                scaler=scaler,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype
             )
             # Calibrate BatchNorm on WA shadow model at epoch end
             if wa_helper is not None:
@@ -339,7 +437,10 @@ def run_adversarial_training(config: dict):
                 adv_train=config.get("adv_train", True),
                 clip_grad=clip_grad,
                 mode=mode,
-                patch_size=patch_size
+                patch_size=patch_size,
+                scaler=scaler,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype
             )
 
         scheduler.step()

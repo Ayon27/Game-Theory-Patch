@@ -88,12 +88,14 @@ class WideResNetSwish(nn.Module):
                  activation_fn = nn.SiLU,
                  num_input_channels: int = 3,
                  patches_per_side: int = 16,
-                 mode: str = "both"):
+                 mode: str = "both",
+                 gradient_checkpointing: bool = True):
         super().__init__()
         self.mode = mode
         self.patches_per_side = patches_per_side
         self.num_patches = patches_per_side * patches_per_side
         self.num_classes = num_classes
+        self.gradient_checkpointing = gradient_checkpointing
 
         num_channels = [16, 16 * width, 32 * width, 64 * width]
         assert (depth - 4) % 6 == 0, f"depth {depth} must satisfy (depth - 4) % 6 == 0"
@@ -137,7 +139,13 @@ class WideResNetSwish(nn.Module):
 
     def forward(self, x: torch.Tensor):
         out = self.init_conv(x)
-        out = self.layer(out)
+        if self.training and self.gradient_checkpointing:
+            from torch.utils.checkpoint import checkpoint
+            for group in self.layer:
+                for blk in group.block:
+                    out = checkpoint(blk, out, use_reentrant=False)
+        else:
+            out = self.layer(out)
         features = self.act(self.batchnorm(out))  # [B, C, H', W']
 
         # Image-level head
@@ -161,6 +169,7 @@ def build_diffusion_model(num_classes: int = 2,
                           width: int = 10,
                           patches_per_side: int = 16,
                           mode: str = "both",
+                          gradient_checkpointing: bool = True,
                           device: str = "cpu") -> WideResNetSwish:
     """Builds and returns the Diffusion WRN-28-10-Swish model."""
     model = WideResNetSwish(
@@ -170,6 +179,7 @@ def build_diffusion_model(num_classes: int = 2,
         activation_fn=nn.SiLU,
         num_input_channels=3,
         patches_per_side=patches_per_side,
-        mode=mode
+        mode=mode,
+        gradient_checkpointing=gradient_checkpointing
     )
     return model.to(device)

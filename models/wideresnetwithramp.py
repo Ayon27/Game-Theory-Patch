@@ -62,7 +62,12 @@ class NetworkBlock(nn.Module):
             )
         self.layer = nn.Sequential(*layers)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, use_checkpoint: bool = False) -> torch.Tensor:
+        if use_checkpoint:
+            from torch.utils.checkpoint import checkpoint
+            for blk in self.layer:
+                x = checkpoint(blk, x, use_reentrant=False)
+            return x
         return self.layer(x)
 
 
@@ -79,12 +84,14 @@ class WideResNetRAMP(nn.Module):
                  num_input_channels: int = 3,
                  patches_per_side: int = 16,
                  mode: str = "both",
-                 activation_fn = nn.ReLU):
+                 activation_fn = nn.ReLU,
+                 gradient_checkpointing: bool = True):
         super().__init__()
         self.mode = mode
         self.patches_per_side = patches_per_side
         self.num_patches = patches_per_side * patches_per_side
         self.num_classes = num_classes
+        self.gradient_checkpointing = gradient_checkpointing
 
         nChannels = [16, 16 * widen_factor, 32 * widen_factor, 64 * widen_factor]
         assert ((depth - 4) % 6 == 0)
@@ -124,10 +131,11 @@ class WideResNetRAMP(nn.Module):
         self.mode = mode
 
     def forward(self, x: torch.Tensor):
+        use_ckpt = self.training and self.gradient_checkpointing
         out = self.conv1(x)
-        out = self.block1(out)
-        out = self.block2(out)
-        out = self.block3(out)
+        out = self.block1(out, use_checkpoint=use_ckpt)
+        out = self.block2(out, use_checkpoint=use_ckpt)
+        out = self.block3(out, use_checkpoint=use_ckpt)
         features = self.relu(self.bn1(out))
 
         # Image-level head
@@ -151,6 +159,7 @@ def build_ramp_model(num_classes: int = 2,
                      width: int = 10,
                      patches_per_side: int = 16,
                      mode: str = "both",
+                     gradient_checkpointing: bool = True,
                      device: str = "cpu") -> WideResNetRAMP:
     """Builds and returns the RAMP model."""
     model = WideResNetRAMP(
@@ -160,6 +169,7 @@ def build_ramp_model(num_classes: int = 2,
         num_input_channels=3,
         patches_per_side=patches_per_side,
         mode=mode,
-        activation_fn=nn.ReLU
+        activation_fn=nn.ReLU,
+        gradient_checkpointing=gradient_checkpointing
     )
     return model.to(device)

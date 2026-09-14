@@ -62,6 +62,9 @@ DEFAULT_CONFIG = {
     "step_train": 50,                      # PGD attack steps during training
     "epsilon_train": 8.0 / 255.0,          # Perturbation budget for training (8/255)
     "use_pseudo_anomaly": True,            # Generate synthetic pseudo-anomalies during training
+    "use_amp": True if torch.cuda.is_available() else False, # Enable Native Mixed Precision (AMP)
+    "amp_dtype": "bfloat16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "float16",
+    "gradient_checkpointing": True,        # Enable gradient checkpointing on WideResNet
     "save_checkpoint_interval": 20,        # Epoch interval for saving intermediate checkpoints
     "checkpoint_dir": str(CHECKPOINT_DIR), # Output path for saving trained models
 
