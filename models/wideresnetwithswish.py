@@ -14,30 +14,44 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 _ACTIVATION = {
-    'relu': nn.ReLU,
-    'swish': nn.SiLU,
+    "relu": nn.ReLU,
+    "swish": nn.SiLU,
 }
 
 
 class _Block(nn.Module):
-    def __init__(self, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU):
+    def __init__(
+        self, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU
+    ):
         super().__init__()
         self.batchnorm_0 = nn.BatchNorm2d(in_planes, momentum=0.01)
         self.act_0 = activation_fn(inplace=True)
-        self.conv_0 = nn.Conv2d(in_planes, out_planes, kernel_size=3,
-                                stride=stride,
-                                padding=1 if stride == 2 else 0,
-                                bias=False)
+        self.conv_0 = nn.Conv2d(
+            in_planes,
+            out_planes,
+            kernel_size=3,
+            stride=stride,
+            padding=1 if stride == 2 else 0,
+            bias=False,
+        )
         self.batchnorm_1 = nn.BatchNorm2d(out_planes, momentum=0.01)
         self.act_1 = activation_fn(inplace=True)
-        self.conv_1 = nn.Conv2d(out_planes, out_planes, kernel_size=3, stride=1,
-                                padding=1, bias=False)
+        self.conv_1 = nn.Conv2d(
+            out_planes, out_planes, kernel_size=3, stride=1, padding=1, bias=False
+        )
         self.has_shortcut = in_planes != out_planes
         if self.has_shortcut:
-            self.shortcut = nn.Conv2d(in_planes, out_planes, kernel_size=1,
-                                      stride=stride, padding=0, bias=False)
+            self.shortcut = nn.Conv2d(
+                in_planes,
+                out_planes,
+                kernel_size=1,
+                stride=stride,
+                padding=0,
+                bias=False,
+            )
         else:
             self.shortcut = None
         self._stride = stride
@@ -60,14 +74,25 @@ class _Block(nn.Module):
 
 
 class _BlockGroup(nn.Module):
-    def __init__(self, num_blocks: int, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU):
+    def __init__(
+        self,
+        num_blocks: int,
+        in_planes: int,
+        out_planes: int,
+        stride: int,
+        activation_fn=nn.SiLU,
+    ):
         super().__init__()
         blocks = []
         for i in range(num_blocks):
-            blocks.append(_Block(in_planes if i == 0 else out_planes,
-                                 out_planes,
-                                 stride if i == 0 else 1,
-                                 activation_fn=activation_fn))
+            blocks.append(
+                _Block(
+                    in_planes if i == 0 else out_planes,
+                    out_planes,
+                    stride if i == 0 else 1,
+                    activation_fn=activation_fn,
+                )
+            )
         self.block = nn.Sequential(*blocks)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,15 +106,18 @@ class WideResNetSwish(nn.Module):
       - Image-level classification (logits for Normal vs Anomaly)
       - Patch-level spatial anomaly scoring (e.g. 16x16 = 256 patches)
     """
-    def __init__(self,
-                 num_classes: int = 2,
-                 depth: int = 28,
-                 width: int = 10,
-                 activation_fn = nn.SiLU,
-                 num_input_channels: int = 3,
-                 patches_per_side: int = 16,
-                 mode: str = "both",
-                 gradient_checkpointing: bool = True):
+
+    def __init__(
+        self,
+        num_classes: int = 2,
+        depth: int = 28,
+        width: int = 10,
+        activation_fn=nn.SiLU,
+        num_input_channels: int = 3,
+        patches_per_side: int = 16,
+        mode: str = "both",
+        gradient_checkpointing: bool = True,
+    ):
         super().__init__()
         self.mode = mode
         self.patches_per_side = patches_per_side
@@ -101,12 +129,36 @@ class WideResNetSwish(nn.Module):
         assert (depth - 4) % 6 == 0, f"depth {depth} must satisfy (depth - 4) % 6 == 0"
         num_blocks = (depth - 4) // 6
 
-        self.init_conv = nn.Conv2d(num_input_channels, num_channels[0],
-                                   kernel_size=3, stride=1, padding=1, bias=False)
+        self.init_conv = nn.Conv2d(
+            num_input_channels,
+            num_channels[0],
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
         self.layer = nn.Sequential(
-            _BlockGroup(num_blocks, num_channels[0], num_channels[1], 1, activation_fn=activation_fn),
-            _BlockGroup(num_blocks, num_channels[1], num_channels[2], 2, activation_fn=activation_fn),
-            _BlockGroup(num_blocks, num_channels[2], num_channels[3], 2, activation_fn=activation_fn),
+            _BlockGroup(
+                num_blocks,
+                num_channels[0],
+                num_channels[1],
+                1,
+                activation_fn=activation_fn,
+            ),
+            _BlockGroup(
+                num_blocks,
+                num_channels[1],
+                num_channels[2],
+                2,
+                activation_fn=activation_fn,
+            ),
+            _BlockGroup(
+                num_blocks,
+                num_channels[2],
+                num_channels[3],
+                2,
+                activation_fn=activation_fn,
+            ),
         )
         self.batchnorm = nn.BatchNorm2d(num_channels[3], momentum=0.01)
         self.act = activation_fn(inplace=True)
@@ -119,14 +171,14 @@ class WideResNetSwish(nn.Module):
         self.patch_head = nn.Sequential(
             nn.Conv2d(num_channels[3], 64, kernel_size=1),
             activation_fn(),
-            nn.Conv2d(64, 1, kernel_size=1)
+            nn.Conv2d(64, 1, kernel_size=1),
         )
 
         # Weight Initialization
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 n = m.kernel_size[0] * m.kernel_size[1] * m.out_channels
-                m.weight.data.normal_(0, math.sqrt(2. / n))
+                m.weight.data.normal_(0, math.sqrt(2.0 / n))
             elif isinstance(m, nn.BatchNorm2d):
                 m.weight.data.fill_(1)
                 m.bias.data.zero_()
@@ -140,7 +192,6 @@ class WideResNetSwish(nn.Module):
     def forward(self, x: torch.Tensor):
         out = self.init_conv(x)
         if self.training and self.gradient_checkpointing:
-            from torch.utils.checkpoint import checkpoint
             for group in self.layer:
                 for blk in group.block:
                     out = checkpoint(blk, out, use_reentrant=False)
@@ -153,8 +204,12 @@ class WideResNetSwish(nn.Module):
         logits = self.logits(pooled)
 
         # Patch-level head
-        patch_features = F.adaptive_avg_pool2d(features, (self.patches_per_side, self.patches_per_side))
-        patch_scores = self.patch_head(patch_features).view(features.size(0), self.num_patches)
+        patch_features = F.adaptive_avg_pool2d(
+            features, (self.patches_per_side, self.patches_per_side)
+        )
+        patch_scores = self.patch_head(patch_features).view(
+            features.size(0), self.num_patches
+        )
 
         if self.mode == "image":
             return logits
@@ -164,13 +219,15 @@ class WideResNetSwish(nn.Module):
             return logits, patch_scores
 
 
-def build_diffusion_model(num_classes: int = 2,
-                          depth: int = 28,
-                          width: int = 10,
-                          patches_per_side: int = 16,
-                          mode: str = "both",
-                          gradient_checkpointing: bool = True,
-                          device: str = "cpu") -> WideResNetSwish:
+def build_diffusion_model(
+    num_classes: int = 2,
+    depth: int = 28,
+    width: int = 10,
+    patches_per_side: int = 16,
+    mode: str = "both",
+    gradient_checkpointing: bool = True,
+    device: str = "cpu",
+) -> WideResNetSwish:
     """Builds and returns the Diffusion WRN-28-10-Swish model."""
     model = WideResNetSwish(
         num_classes=num_classes,
@@ -180,6 +237,6 @@ def build_diffusion_model(num_classes: int = 2,
         num_input_channels=3,
         patches_per_side=patches_per_side,
         mode=mode,
-        gradient_checkpointing=gradient_checkpointing
+        gradient_checkpointing=gradient_checkpointing,
     )
     return model.to(device)
