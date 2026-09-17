@@ -8,6 +8,8 @@ overridable from terminal CLI arguments.
 """
 
 import os
+import random
+import numpy as np
 import torch
 from pathlib import Path
 
@@ -190,6 +192,14 @@ def add_common_cli_arguments(parser):
     return parser
 
 
+def set_seed(seed: int = 42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def parse_and_merge_config(cli_args):
     """Merges parsed CLI arguments with default config dictionary."""
     config = DEFAULT_CONFIG.copy()
@@ -202,5 +212,8 @@ def parse_and_merge_config(cli_args):
         config["epsilon"] = config["epsilon_int"] / 255.0
         config["epsilon_test"] = config["epsilon_int"] / 255.0
         config["epsilon_train"] = config["epsilon_int"] / 255.0
+
+    # Initialize seed globally
+    set_seed(config.get("seed", 42))
 
     return config
