@@ -274,6 +274,7 @@ def run_adversarial_training(config: dict):
     Executes adversarial training for custom models on VisA and MVTec.
     Supports both DM-Improves-AT (TRADES + WA) and standard PGD-AT.
     """
+    set_seed(config.get("seed", 42))
     device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available() and "cuda" in str(device):
         torch.backends.cudnn.benchmark = True
