@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from configs.default_config import DEFAULT_CONFIG
+from configs.default_config import DEFAULT_CONFIG, set_seed
 from datasets.utils import get_dataloader, patchify, label_patch
 from datasets.pseudo_anomaly import AnomalyGenerator
 from models.model_wrapper import get_model
