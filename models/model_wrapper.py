@@ -176,7 +176,7 @@ def get_model(model_name: str,
                 device=device
             )
             display_name = "WRN-Diffusion"
-            target_size = 32
+            target_size = None  # Native 224x224 resolution
         elif training_type == "ramp":
             base_model = build_ramp_model(
                 num_classes=num_classes,
@@ -186,7 +186,7 @@ def get_model(model_name: str,
                 device=device
             )
             display_name = "WRN-RAMP"
-            target_size = 32
+            target_size = None  # Native 224x224 resolution
         else:
             raise ValueError(f"Unknown training_type '{training_type}' for WRN. Must be 'diffusion' or 'ramp'.")
 

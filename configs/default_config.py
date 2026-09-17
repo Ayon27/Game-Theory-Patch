@@ -68,6 +68,7 @@ DEFAULT_CONFIG = {
     "gradient_checkpointing": False,       # Disable gradient checkpointing on modern high-VRAM GPUs (A100/V100/RTX4090)
     "save_checkpoint_interval": 20,        # Epoch interval for saving intermediate checkpoints
     "checkpoint_dir": str(CHECKPOINT_DIR), # Output path for saving trained models
+    "eval_clean": True,                    # Automatically evaluate clean accuracy and AUROC post-training
 
     # ─── Diffusion Generative Process & Synthetic Data Pipeline (DM-Improves-AT) ───
     "aux_data_dir": "data/diffusion_data", # Directory where auxiliary .npz files are saved
@@ -179,6 +180,10 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--gradient_checkpointing", action="store_true",
                         default=DEFAULT_CONFIG["gradient_checkpointing"],
                         help="Enable gradient checkpointing to save VRAM on low-memory GPUs.")
+    parser.add_argument("--eval_clean", action="store_true", default=DEFAULT_CONFIG["eval_clean"],
+                        help="Automatically run clean evaluation benchmark after adversarial training.")
+    parser.add_argument("--no_eval_clean", action="store_false", dest="eval_clean",
+                        help="Disable automated clean evaluation after training.")
     parser.add_argument("--attack_type", type=str, default=DEFAULT_CONFIG["attack_type"],
                         choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"],
                         help="Specific attack type to evaluate.")

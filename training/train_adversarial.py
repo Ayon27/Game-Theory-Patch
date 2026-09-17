@@ -464,6 +464,29 @@ def run_adversarial_training(config: dict):
     print(f"\nTraining completed in {elapsed / 60:.2f} minutes.")
     res_path = save_path_wa if wa_helper is not None else save_path_last
 
+    # Automated Clean Evaluation Post-Training
+    if config.get("eval_clean", True):
+        print("\n" + "-" * 75)
+        print(f"RUNNING AUTOMATED CLEAN EVALUATION ON TEST SET ({class_name.upper()})")
+        print("-" * 75)
+        try:
+            last_metrics = expert_wrapper.evaluate_dataloader(test_loader)
+            print(f"[{class_name.upper()} - LAST] Clean Acc: {last_metrics.get('accuracy', 0.0)*100:.2f}% | "
+                  f"Img AUROC: {last_metrics.get('image_auroc', 0.0)*100:.2f}% | "
+                  f"Pix AUROC: {last_metrics.get('pixel_auroc', 0.0)*100:.2f}%")
+
+            if wa_helper is not None:
+                wa_expert = wa_helper.get_model()
+                wa_metrics = wa_expert.evaluate_dataloader(test_loader)
+                delta_acc = (wa_metrics.get('accuracy', 0.0) - last_metrics.get('accuracy', 0.0)) * 100
+                sign = "+" if delta_acc > 0 else ""
+                print(f"[{class_name.upper()} - WA  ] Clean Acc: {wa_metrics.get('accuracy', 0.0)*100:.2f}% | "
+                      f"Img AUROC: {wa_metrics.get('image_auroc', 0.0)*100:.2f}% | "
+                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0)*100:.2f}% | WA Gain: {sign}{delta_acc:.2f}%")
+        except Exception as e:
+            print(f"[WARNING] Post-training clean evaluation encountered an error: {e}")
+        print("-" * 75 + "\n")
+
     del expert_wrapper
     del train_loader, test_loader
     if wa_helper is not None:
