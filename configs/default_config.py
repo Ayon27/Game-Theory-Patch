@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
 
     # ─── Adversarial Training (DM-Improves-AT & PGD-AT) ───
     "training_mode": "trades",             # 'trades' (DM-Improves-AT) or 'pgd_at'
-    "epochs": 100,                         # Training epochs
+    "epochs": 300,                         # Training epochs
     "lr": 0.001,                           # Learning rate
     "optimizer": "sgd",                    # 'sgd' (DM-Improves-AT with Nesterov) or 'adamw'
     "weight_decay": 5e-4,                  # Optimizer weight decay (0 on BN/biases)
