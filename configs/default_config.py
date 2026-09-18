@@ -49,6 +49,7 @@ DEFAULT_CONFIG = {
     "mode": "both",                        # 'image' (2-class logits), 'patch' (patch scores), or 'both'
     "num_classes": 2,                      # Binary anomaly classification: 0=normal, 1=anomaly
     "patch_size": 14,                      # Patch size (14x14 -> 16x16 = 256 patches at 224x224)
+    "target_size": None,                   # Optional downsampling resolution (e.g. 32), None for native image_size
     "device": "cuda" if torch.cuda.is_available() else "cpu",
 
     # ─── Adversarial Training (DM-Improves-AT & PGD-AT) ───
@@ -101,94 +102,55 @@ DEFAULT_CONFIG = {
 
 
 def add_common_cli_arguments(parser):
-    """Adds standardized CLI arguments to any argparse.ArgumentParser."""
+    """Adds standardized CLI arguments to an argparse.ArgumentParser."""
+    D = DEFAULT_CONFIG
     # Data & Dataset
-    parser.add_argument("--dataset", type=str, default=DEFAULT_CONFIG["dataset"],
-                        choices=["visa", "mvtec"], help="Target anomaly dataset.")
-    parser.add_argument("--class_name", type=str, default=DEFAULT_CONFIG["class_name"],
-                        help="Target object/class name (or 'all' to run all classes).")
-    parser.add_argument("--classes", type=str, nargs="+", default=None,
-                        help="Specific list of classes to process (e.g. --classes candle capsules).")
-    parser.add_argument("--data_dir", type=str, default=DEFAULT_CONFIG["data_dir"],
-                        help="Root directory where datasets are stored.")
-    parser.add_argument("--image_size", type=int, default=DEFAULT_CONFIG["image_size"],
-                        help="Spatial image resolution (e.g. 224).")
-    parser.add_argument("--batch_size", type=int, default=DEFAULT_CONFIG["train_batch_size"],
-                        help="Batch size for training and evaluation.")
-    parser.add_argument("--samples", type=int, default=DEFAULT_CONFIG["samples"],
-                        help="Number of test samples to evaluate (-1 for all).")
-    parser.add_argument("--seed", type=int, default=DEFAULT_CONFIG["seed"],
-                        help="Random seed for reproducibility.")
+    parser.add_argument("--dataset", type=str, default=D["dataset"], choices=["visa", "mvtec"], help="Target dataset.")
+    parser.add_argument("--class_name", type=str, default=D["class_name"], help="Target class name or 'all'.")
+    parser.add_argument("--classes", type=str, nargs="+", default=None, help="Specific list of classes to process.")
+    parser.add_argument("--data_dir", type=str, default=D["data_dir"], help="Root dataset directory.")
+    parser.add_argument("--image_size", type=int, default=D["image_size"], help="Spatial image resolution.")
+    parser.add_argument("--batch_size", type=int, default=D["train_batch_size"], help="Batch size.")
+    parser.add_argument("--samples", type=int, default=D["samples"], help="Test samples (-1 for all).")
+    parser.add_argument("--seed", type=int, default=D["seed"], help="Random seed.")
 
-    # Diffusion Generative Process & Auxiliary Data Stream
-    parser.add_argument("--aux_data_filename", type=str, default=None,
-                        help="Path to pre-generated diffusion .npz file (e.g. data/diffusion_data/visa_candle_aux.npz).")
-    parser.add_argument("--aux_data_dir", type=str, default=DEFAULT_CONFIG["aux_data_dir"],
-                        help="Directory to check for pre-generated auxiliary diffusion pools.")
-    parser.add_argument("--unsup_fraction", type=float, default=DEFAULT_CONFIG["unsup_fraction"],
-                        help="Fraction of auxiliary diffusion samples in each training mini-batch (default: 0.7).")
-    parser.add_argument("--no_auto_diffusion", action="store_false", dest="auto_generate_diffusion", default=True,
-                        help="Disable automatic diffusion generation when aux data is missing.")
-    parser.add_argument("--force_diffusion_gen", action="store_true", default=False,
-                        help="Force regeneration of diffusion auxiliary pool even if .npz file exists.")
-    parser.add_argument("--diffusion_epochs", type=int, default=DEFAULT_CONFIG["diffusion_epochs"],
-                        help="Epochs to train generative diffusion U-Net if auto-generating (default: 50).")
-    parser.add_argument("--ddim_steps", type=int, default=DEFAULT_CONFIG["ddim_steps"],
-                        help="Accelerated deterministic DDIM sampling steps (default: 25).")
-    parser.add_argument("--aux_pool_size", type=int, default=DEFAULT_CONFIG["aux_pool_size"],
-                        help="Number of synthetic samples to generate into .npz pool (default: 2000).")
+    # Diffusion & Aux Data
+    parser.add_argument("--aux_data_filename", type=str, default=None, help="Path to pre-generated .npz file.")
+    parser.add_argument("--aux_data_dir", type=str, default=D["aux_data_dir"], help="Auxiliary data directory.")
+    parser.add_argument("--unsup_fraction", type=float, default=D["unsup_fraction"], help="Aux sample fraction (0.7).")
+    parser.add_argument("--no_auto_diffusion", action="store_false", dest="auto_generate_diffusion", default=True, help="Disable auto diffusion.")
+    parser.add_argument("--force_diffusion_gen", action="store_true", default=False, help="Force aux pool regeneration.")
+    parser.add_argument("--diffusion_epochs", type=int, default=D["diffusion_epochs"], help="Diffusion training epochs.")
+    parser.add_argument("--ddim_steps", type=int, default=D["ddim_steps"], help="DDIM sampling steps.")
+    parser.add_argument("--aux_pool_size", type=int, default=D["aux_pool_size"], help="Synthetic pool size.")
 
     # Model & Mode
-    parser.add_argument("--model_name", type=str, default=DEFAULT_CONFIG["model_name"],
-                        help="Target model architecture (e.g. 'wrn', 'cait', 'dino').")
-    parser.add_argument("--training_type", type=str, default=DEFAULT_CONFIG["training_type"],
-                        choices=["diffusion", "ramp"], help="Adversarial training type ('diffusion' or 'ramp').")
-    parser.add_argument("--mode", type=str, default=DEFAULT_CONFIG["mode"],
-                        choices=["image", "patch", "both"],
-                        help="Output formulation: 'image' (logits), 'patch' (spatial scores), 'both'.")
-    parser.add_argument("--device", type=str, default=DEFAULT_CONFIG["device"],
-                        choices=["cuda", "cpu"], help="Compute device.")
+    parser.add_argument("--model_name", type=str, default=D["model_name"], help="Model architecture ('wrn', 'dino').")
+    parser.add_argument("--training_type", type=str, default=D["training_type"], choices=["diffusion", "ramp"], help="Training type.")
+    parser.add_argument("--mode", type=str, default=D["mode"], choices=["image", "patch", "both"], help="Output mode.")
+    parser.add_argument("--target_size", type=int, default=D["target_size"], help="Optional target downsample size (e.g. 32). Default: None (native image_size).")
+    parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
 
-    # Adversarial Training Hyperparameters (DM-Improves-AT & PGD-AT)
-    parser.add_argument("--training_mode", type=str, default=DEFAULT_CONFIG["training_mode"],
-                        choices=["trades", "pgd_at"],
-                        help="Training method: 'trades' (DM-Improves-AT TRADES + WA) or 'pgd_at'.")
-    parser.add_argument("--beta", type=float, default=DEFAULT_CONFIG["beta"],
-                        help="TRADES regularization trade-off parameter beta (default: 5.0).")
-    parser.add_argument("--tau", type=float, default=DEFAULT_CONFIG["tau"],
-                        help="Weight Averaging (WA) exponential moving average decay tau (default: 0.995).")
-    parser.add_argument("--ls", type=float, default=DEFAULT_CONFIG["ls"],
-                        help="Label smoothing factor (default: 0.1).")
-    parser.add_argument("--optimizer", type=str, default=DEFAULT_CONFIG["optimizer"],
-                        choices=["sgd", "adamw"], help="Optimizer type ('sgd' or 'adamw').")
-    parser.add_argument("--clip_grad", type=float, default=DEFAULT_CONFIG["clip_grad"],
-                        help="Gradient clipping max norm (default: 1.0).")
-    parser.add_argument("--eps", "--epsilon", type=float, default=8.0,
-                        dest="epsilon_int", help="Perturbation budget in 0-255 range (default: 8 for 8/255).")
-    parser.add_argument("--steps", type=int, default=DEFAULT_CONFIG["step_test"],
-                        help="Number of attack steps for testing / evaluation.")
-    parser.add_argument("--step_train", type=int, default=DEFAULT_CONFIG["step_train"],
-                        help="Number of attack steps for adversarial training.")
-    parser.add_argument("--epochs", type=int, default=DEFAULT_CONFIG["epochs"],
-                        help="Total training epochs.")
-    parser.add_argument("--lr", type=float, default=DEFAULT_CONFIG["lr"],
-                        help="Learning rate.")
-    parser.add_argument("--weight_decay", type=float, default=DEFAULT_CONFIG["weight_decay"],
-                        help="Weight decay.")
-    parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_CONFIG["checkpoint_dir"],
-                        help="Directory for saving or loading checkpoints.")
-    parser.add_argument("--no_adv_train", action="store_false", dest="adv_train", default=True,
-                        help="Disable adversarial training (train clean model only).")
-    parser.add_argument("--gradient_checkpointing", action="store_true",
-                        default=DEFAULT_CONFIG["gradient_checkpointing"],
-                        help="Enable gradient checkpointing to save VRAM on low-memory GPUs.")
-    parser.add_argument("--eval_clean", action="store_true", default=DEFAULT_CONFIG["eval_clean"],
-                        help="Automatically run clean evaluation benchmark after adversarial training.")
-    parser.add_argument("--no_eval_clean", action="store_false", dest="eval_clean",
-                        help="Disable automated clean evaluation after training.")
-    parser.add_argument("--attack_type", type=str, default=DEFAULT_CONFIG["attack_type"],
-                        choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"],
-                        help="Specific attack type to evaluate.")
+    # Training & Attack Hyperparameters
+    parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at"], help="Training mode.")
+    parser.add_argument("--beta", type=float, default=D["beta"], help="TRADES beta.")
+    parser.add_argument("--tau", type=float, default=D["tau"], help="Weight Averaging decay tau.")
+    parser.add_argument("--ls", type=float, default=D["ls"], help="Label smoothing factor.")
+    parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
+    parser.add_argument("--clip_grad", type=float, default=D["clip_grad"], help="Gradient clipping max norm.")
+    parser.add_argument("--eps", "--epsilon", type=float, default=8.0, dest="epsilon_int", help="Perturbation budget (8 for 8/255).")
+    parser.add_argument("--steps", type=int, default=D["step_test"], help="Attack steps for evaluation.")
+    parser.add_argument("--step_train", type=int, default=D["step_train"], help="Attack steps for training.")
+    parser.add_argument("--epochs", type=int, default=D["epochs"], help="Total training epochs.")
+    parser.add_argument("--lr", type=float, default=D["lr"], help="Learning rate.")
+    parser.add_argument("--weight_decay", type=float, default=D["weight_decay"], help="Weight decay.")
+    parser.add_argument("--checkpoint_dir", type=str, default=D["checkpoint_dir"], help="Checkpoint directory.")
+    parser.add_argument("--no_adv_train", action="store_false", dest="adv_train", default=True, help="Disable adv training.")
+    parser.add_argument("--gradient_checkpointing", action="store_true", default=D["gradient_checkpointing"], help="Enable gradient checkpointing.")
+    parser.add_argument("--eval_clean", action="store_true", default=D["eval_clean"], help="Run clean eval after training.")
+    parser.add_argument("--no_eval_clean", action="store_false", dest="eval_clean", help="Disable clean eval.")
+    parser.add_argument("--attack_type", type=str, default=D["attack_type"],
+                        choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"], help="Attack type.")
     return parser
 
 

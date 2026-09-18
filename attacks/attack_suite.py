@@ -12,7 +12,22 @@ import torch.nn.functional as F
 from typing import List, Optional, Union
 
 from .attack_utils import project_linf, project_l2, project_l1
-from training.losses import PatchAttackLoss
+
+
+class PatchAttackLoss(torch.nn.Module):
+    """
+    Patch-level adversarial attack objective function.
+    Maximizes anomaly scores on normal background patches (inducing false alarms)
+    and suppresses anomaly scores on genuine defect patches (inducing missed detections).
+    """
+    def forward(self, patch_scores: torch.Tensor, patch_masks: torch.Tensor):
+        zeros_count = (patch_masks == 0).sum(dim=1)
+        non_zeros_count = (patch_masks != 0).sum(dim=1)
+        normal_loss = ((1.0 - patch_masks) * patch_scores).sum(dim=1) / (zeros_count + 1e-8)
+        anomalous_loss = (patch_masks * patch_scores).sum(dim=1) / (non_zeros_count + 1e-8)
+        loss_indiv = normal_loss - anomalous_loss
+        return loss_indiv, loss_indiv.sum()
+
 
 _patch_attack_loss = PatchAttackLoss()
 

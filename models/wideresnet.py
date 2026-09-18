@@ -1,8 +1,8 @@
 """
-Diffusion Model Architecture: WideResNet with Swish Activations
-==============================================================
-WideResNet-28-10 with Swish (SiLU) non-linearities, representing the
-diffusion-trained / diffusion-augmented robust backbone.
+WideResNet-28-10 Backbone for Adversarial Anomaly Detection
+============================================================
+Unified architecture supporting both Swish (SiLU) and ReLU activations.
+Used as the backbone for both the Diffusion-trained and RAMP defense experts.
 
 Supports:
 1. Image-level binary classification (2 logits: Normal vs Anomaly).
@@ -16,42 +16,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-_ACTIVATION = {
-    "relu": nn.ReLU,
-    "swish": nn.SiLU,
-}
-
 
 class _Block(nn.Module):
-    def __init__(
-        self, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU
-    ):
+    def __init__(self, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU):
         super().__init__()
         self.batchnorm_0 = nn.BatchNorm2d(in_planes, momentum=0.01)
         self.act_0 = activation_fn(inplace=True)
         self.conv_0 = nn.Conv2d(
-            in_planes,
-            out_planes,
-            kernel_size=3,
-            stride=stride,
-            padding=1 if stride == 2 else 0,
-            bias=False,
+            in_planes, out_planes, kernel_size=3, stride=stride,
+            padding=1 if stride == 2 else 0, bias=False,
         )
         self.batchnorm_1 = nn.BatchNorm2d(out_planes, momentum=0.01)
         self.act_1 = activation_fn(inplace=True)
-        self.conv_1 = nn.Conv2d(
-            out_planes, out_planes, kernel_size=3, stride=1, padding=1, bias=False
-        )
+        self.conv_1 = nn.Conv2d(out_planes, out_planes, kernel_size=3, stride=1, padding=1, bias=False)
         self.has_shortcut = in_planes != out_planes
         if self.has_shortcut:
-            self.shortcut = nn.Conv2d(
-                in_planes,
-                out_planes,
-                kernel_size=1,
-                stride=stride,
-                padding=0,
-                bias=False,
-            )
+            self.shortcut = nn.Conv2d(in_planes, out_planes, kernel_size=1, stride=stride, padding=0, bias=False)
         else:
             self.shortcut = None
         self._stride = stride
@@ -74,14 +54,7 @@ class _Block(nn.Module):
 
 
 class _BlockGroup(nn.Module):
-    def __init__(
-        self,
-        num_blocks: int,
-        in_planes: int,
-        out_planes: int,
-        stride: int,
-        activation_fn=nn.SiLU,
-    ):
+    def __init__(self, num_blocks: int, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU):
         super().__init__()
         blocks = []
         for i in range(num_blocks):
@@ -99,10 +72,10 @@ class _BlockGroup(nn.Module):
         return self.block(x)
 
 
-class WideResNetSwish(nn.Module):
+class WideResNet(nn.Module):
     """
-    Diffusion Model Backbone: WideResNet with Swish/SiLU.
-    Capable of dual-head inference:
+    Unified WideResNet backbone supporting both Swish (SiLU) and ReLU activations.
+    Dual-head inference:
       - Image-level classification (logits for Normal vs Anomaly)
       - Patch-level spatial anomaly scoring (e.g. 16x16 = 256 patches)
     """
@@ -130,44 +103,22 @@ class WideResNetSwish(nn.Module):
         num_blocks = (depth - 4) // 6
 
         self.init_conv = nn.Conv2d(
-            num_input_channels,
-            num_channels[0],
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            bias=False,
+            num_input_channels, num_channels[0],
+            kernel_size=3, stride=1, padding=1, bias=False,
         )
         self.layer = nn.Sequential(
-            _BlockGroup(
-                num_blocks,
-                num_channels[0],
-                num_channels[1],
-                1,
-                activation_fn=activation_fn,
-            ),
-            _BlockGroup(
-                num_blocks,
-                num_channels[1],
-                num_channels[2],
-                2,
-                activation_fn=activation_fn,
-            ),
-            _BlockGroup(
-                num_blocks,
-                num_channels[2],
-                num_channels[3],
-                2,
-                activation_fn=activation_fn,
-            ),
+            _BlockGroup(num_blocks, num_channels[0], num_channels[1], 1, activation_fn=activation_fn),
+            _BlockGroup(num_blocks, num_channels[1], num_channels[2], 2, activation_fn=activation_fn),
+            _BlockGroup(num_blocks, num_channels[2], num_channels[3], 2, activation_fn=activation_fn),
         )
         self.batchnorm = nn.BatchNorm2d(num_channels[3], momentum=0.01)
         self.act = activation_fn(inplace=True)
         self.num_channels = num_channels[3]
 
-        # 1. Image-level classification head
+        # Image-level classification head
         self.logits = nn.Linear(num_channels[3], num_classes)
 
-        # 2. Patch-level spatial anomaly scoring head
+        # Patch-level spatial anomaly scoring head
         self.patch_head = nn.Sequential(
             nn.Conv2d(num_channels[3], 64, kernel_size=1),
             activation_fn(),
@@ -197,19 +148,15 @@ class WideResNetSwish(nn.Module):
                     out = checkpoint(blk, out, use_reentrant=False)
         else:
             out = self.layer(out)
-        features = self.act(self.batchnorm(out))  # [B, C, H', W']
+        features = self.act(self.batchnorm(out))
 
         # Image-level head
         pooled = F.adaptive_avg_pool2d(features, 1).view(features.size(0), -1)
         logits = self.logits(pooled)
 
         # Patch-level head
-        patch_features = F.adaptive_avg_pool2d(
-            features, (self.patches_per_side, self.patches_per_side)
-        )
-        patch_scores = self.patch_head(patch_features).view(
-            features.size(0), self.num_patches
-        )
+        patch_features = F.adaptive_avg_pool2d(features, (self.patches_per_side, self.patches_per_side))
+        patch_scores = self.patch_head(patch_features).view(features.size(0), self.num_patches)
 
         if self.mode == "image":
             return logits
@@ -227,16 +174,31 @@ def build_diffusion_model(
     mode: str = "both",
     gradient_checkpointing: bool = True,
     device: str = "cpu",
-) -> WideResNetSwish:
-    """Builds and returns the Diffusion WRN-28-10-Swish model."""
-    model = WideResNetSwish(
-        num_classes=num_classes,
-        depth=depth,
-        width=width,
-        activation_fn=nn.SiLU,
-        num_input_channels=3,
-        patches_per_side=patches_per_side,
-        mode=mode,
+) -> WideResNet:
+    """Builds and returns the WRN-28-10-Swish model."""
+    model = WideResNet(
+        num_classes=num_classes, depth=depth, width=width,
+        activation_fn=nn.SiLU, num_input_channels=3,
+        patches_per_side=patches_per_side, mode=mode,
+        gradient_checkpointing=gradient_checkpointing,
+    )
+    return model.to(device)
+
+
+def build_ramp_model(
+    num_classes: int = 2,
+    depth: int = 28,
+    width: int = 10,
+    patches_per_side: int = 16,
+    mode: str = "both",
+    gradient_checkpointing: bool = True,
+    device: str = "cpu",
+) -> WideResNet:
+    """Builds and returns the RAMP WRN-28-10-ReLU model."""
+    model = WideResNet(
+        num_classes=num_classes, depth=depth, width=width,
+        activation_fn=nn.ReLU, num_input_channels=3,
+        patches_per_side=patches_per_side, mode=mode,
         gradient_checkpointing=gradient_checkpointing,
     )
     return model.to(device)

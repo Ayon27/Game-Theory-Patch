@@ -3,14 +3,8 @@
 CLI Entrypoint: Game-Theoretic Minimax Evaluation Framework
 ===========================================================
 Usage:
-    # Run evaluation across all 12 classes of VisA:
     python run_game_framework.py --dataset visa --class_name all --samples 100 --eps 8 --defense_pool diffusion dino
-
-    # Run on a single class:
-    python run_game_framework.py --dataset visa --class_name candle --samples 100 --eps 8 --defense_pool diffusion dino
-
-    # Run on specific classes:
-    python run_game_framework.py --dataset visa --classes candle capsules --samples 100
+    python run_game_framework.py --dataset visa --class_name candle --samples 100 --eps 8
 """
 
 import argparse
@@ -19,20 +13,15 @@ import numpy as np
 import torch
 from pathlib import Path
 
-# Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from configs.default_config import (
-    add_common_cli_arguments,
-    parse_and_merge_config,
-    VISA_CLASSES,
-    MVTEC_CLASSES,
-)
+from configs.default_config import add_common_cli_arguments, parse_and_merge_config
 from datasets.utils import get_dataloader
 from models.model_wrapper import get_model
 from game_theory.payoff_evaluator import run_game_theoretic_evaluation
+from utils import resolve_target_classes, cleanup_gpu, print_banner, print_class_header
 
 
 def main():
@@ -41,7 +30,7 @@ def main():
     )
     parser = add_common_cli_arguments(parser)
     parser.add_argument("--defense_pool", type=str, nargs="+", default=["diffusion", "dino"],
-                        help="List of defense models in candidate pool: 'diffusion', 'ramp', 'dino'.")
+                        help="List of defense models in candidate pool.")
     parser.add_argument("--aggregation", type=str, default="softmax_avg",
                         choices=["softmax_avg", "majority_vote"],
                         help="Ensemble aggregation strategy.")
@@ -59,76 +48,50 @@ def main():
     samples = config.get("samples", -1)
     epsilon = config.get("epsilon_test", 8.0 / 255.0)
     steps = config.get("steps", 20)
-    defense_pool_names = args.defense_pool
+    target_classes = resolve_target_classes(config, args.classes)
 
-    # Determine target classes list
-    if args.classes:
-        target_classes = args.classes
-    elif str(config.get("class_name", "")).lower() == "all":
-        target_classes = VISA_CLASSES if dataset_name == "visa" else MVTEC_CLASSES
-    else:
-        target_classes = [config.get("class_name", "candle")]
-
-    print("\n" + "=" * 75)
-    print("GAME-THEORETIC BATCH EVALUATION PLAN")
-    print(f"Dataset: {dataset_name.upper()} | Target Classes ({len(target_classes)}): {target_classes}")
-    print(f"Defense Pool: {defense_pool_names} | Epsilon: {epsilon * 255:.1f}/255 | Steps: {steps}")
-    print(f"Aggregation: {args.aggregation} | Max Ensemble Size: {args.game_n}")
-    print("=" * 75 + "\n")
+    print_banner("GAME-THEORETIC BATCH EVALUATION PLAN", {
+        "Dataset": f"{dataset_name.upper()} | Target Classes ({len(target_classes)}): {target_classes}",
+        "Defense Pool": f"{args.defense_pool} | Epsilon: {epsilon * 255:.1f}/255 | Steps: {steps}",
+        "Aggregation": f"{args.aggregation} | Max Ensemble Size: {args.game_n}",
+    })
 
     results_by_class = {}
 
     for idx, cls in enumerate(target_classes, start=1):
-        print("\n" + "#" * 75)
-        print(f"EVALUATING CLASS [{idx}/{len(target_classes)}]: {cls.upper()}")
-        print("#" * 75)
+        print_class_header(idx, len(target_classes), f"EVALUATING CLASS: {cls}")
 
         try:
-            # 1. Load Test DataLoader
             _, test_loader = get_dataloader(
-                dataset_name=dataset_name,
-                class_name=cls,
-                data_dir=config.get("data_dir", "data"),
-                image_size=image_size,
-                train_batch_size=batch_size,
-                test_batch_size=batch_size,
+                dataset_name=dataset_name, class_name=cls,
+                data_dir=config.get("data_dir", "data"), image_size=image_size,
+                train_batch_size=batch_size, test_batch_size=batch_size,
                 num_workers=config.get("num_workers", 2),
-                seed=config.get("seed", 42),
-                max_samples=samples
+                seed=config.get("seed", 42), max_samples=samples
             )
 
-            # 2. Instantiate Defense Experts
             defense_experts = {}
-            for name in defense_pool_names:
+            for name in args.defense_pool:
                 exp = get_model(
-                    model_name=name,
-                    mode=mode,
+                    model_name=name, mode=mode,
                     num_classes=config.get("num_classes", 2),
-                    image_size=image_size,
-                    device=device
+                    image_size=image_size, device=device,
+                    target_size=config.get("target_size", None)
                 )
                 defense_experts[exp.model_name] = exp
 
-            # 3. Run Game-Theoretic Evaluation
             solution = run_game_theoretic_evaluation(
-                defense_experts=defense_experts,
-                test_loader=test_loader,
-                epsilon=epsilon,
-                steps=steps,
-                game_n=args.game_n,
-                mode=mode,
-                aggregation=args.aggregation,
-                device=device
+                defense_experts=defense_experts, test_loader=test_loader,
+                epsilon=epsilon, steps=steps, game_n=args.game_n,
+                mode=mode, aggregation=args.aggregation, device=device
             )
             results_by_class[cls] = solution
 
         except Exception as e:
             print(f"ERROR on class '{cls}': {e}")
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        cleanup_gpu()
 
-    # Summary table across all evaluated classes
     if results_by_class:
         print("\n" + "=" * 75)
         print("SUMMARY ACROSS ALL EVALUATED CLASSES")

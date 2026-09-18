@@ -12,8 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Dict, Any
 
-from .wideresnetwithswish import build_diffusion_model
-from .wideresnetwithramp import build_ramp_model
+from .wideresnet import build_diffusion_model, build_ramp_model
 from .dino_patchguard import build_dino_model
 from datasets.utils import get_auc
 
@@ -63,14 +62,16 @@ class ExpertWrapper(nn.Module):
         return self(x)
 
     @torch.no_grad()
-    def evaluate_dataloader(self, data_loader, top_k: int = 3) -> Dict[str, float]:
+    def evaluate_dataloader(self, data_loader, top_k: int = 3, patches_per_side: int = None) -> Dict[str, Any]:
         """
         Evaluates the model over an entire DataLoader.
-        Returns accuracy for 'image' mode, and AUROC for 'patch' mode.
+        Returns accuracy, confusion matrix, F1, normal/anomaly accuracy,
+        and AUROC metrics depending on mode.
         """
         self.eval()
         total_samples = 0
         correct_samples = 0
+        tp, fp, tn, fn = 0, 0, 0, 0
 
         test_scores = []
         test_labels = []
@@ -81,41 +82,61 @@ class ExpertWrapper(nn.Module):
             labels = batch[1].to(self.device)
             masks = batch[2].to(self.device)
 
-            if self.mode == "image":
-                logits = self(images)
+            out = self(images)
+            if isinstance(out, tuple):
+                logits, patch_scores = out
+            elif self.mode == "image":
+                logits, patch_scores = out, None
+            else:
+                logits, patch_scores = None, out
+
+            if logits is not None:
                 preds = logits.argmax(dim=-1)
                 correct_samples += (preds == labels).sum().item()
                 total_samples += images.size(0)
+                for p, y in zip(preds.view(-1), labels.view(-1)):
+                    pi, yi = int(p.item()), int(y.item())
+                    if yi == 1 and pi == 1: tp += 1
+                    elif yi == 0 and pi == 1: fp += 1
+                    elif yi == 0 and pi == 0: tn += 1
+                    elif yi == 1 and pi == 0: fn += 1
 
-            elif self.mode == "patch":
-                patch_scores = self(images)
+            if patch_scores is not None:
                 test_scores.append(patch_scores.cpu())
                 test_labels.append(labels.cpu())
                 test_masks.append(masks.cpu())
 
-            else:  # both
-                logits, patch_scores = self(images)
-                preds = logits.argmax(dim=-1)
-                correct_samples += (preds == labels).sum().item()
-                total_samples += images.size(0)
-                test_scores.append(patch_scores.cpu())
-                test_labels.append(labels.cpu())
-                test_masks.append(masks.cpu())
+        metrics: Dict[str, Any] = {}
 
-        metrics = {}
         if self.mode in ["image", "both"]:
-            acc = correct_samples / total_samples if total_samples > 0 else 0.0
-            metrics["accuracy"] = float(acc)
+            acc = (correct_samples / total_samples * 100.0) if total_samples > 0 else 0.0
+            normal_total = tn + fp
+            anomaly_total = tp + fn
+            normal_acc = (tn / normal_total * 100.0) if normal_total > 0 else 0.0
+            anomaly_acc = (tp / anomaly_total * 100.0) if anomaly_total > 0 else 0.0
+            precision = (tp / (tp + fp) * 100.0) if (tp + fp) > 0 else 0.0
+            recall = (tp / (tp + fn) * 100.0) if (tp + fn) > 0 else 0.0
+            f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+            metrics.update({
+                "accuracy": round(acc, 2),
+                "normal_acc": round(normal_acc, 2),
+                "anomaly_acc": round(anomaly_acc, 2),
+                "precision": round(precision, 2),
+                "recall": round(recall, 2),
+                "f1": round(f1, 2),
+                "total_samples": total_samples,
+                "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+            })
 
         if self.mode in ["patch", "both"] and len(test_scores) > 0:
-            patches_per_side = getattr(self.model, "patches_per_side", 16)
+            pps = patches_per_side or getattr(self.model, "patches_per_side", 16)
             img_auc, pix_auc = get_auc(
                 test_scores, test_labels, test_masks,
-                patches_per_side=patches_per_side,
-                top_k=top_k
+                patches_per_side=pps, top_k=top_k
             )
-            metrics["image_auroc"] = float(img_auc)
-            metrics["pixel_auroc"] = float(pix_auc)
+            metrics["image_auroc"] = round(img_auc * 100.0, 2)
+            metrics["pixel_auroc"] = round(pix_auc * 100.0, 2)
 
         return metrics
 
@@ -155,6 +176,7 @@ def get_model(model_name: str,
               image_size: int = 224,
               device: str = "cpu",
               gradient_checkpointing: bool = True,
+              target_size: Optional[int] = None,
               checkpoint_path: Optional[str] = None) -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
@@ -164,7 +186,6 @@ def get_model(model_name: str,
     model_name = model_name.lower()
     training_type = training_type.lower()
     patches_per_side = image_size // 14  # default patch size 14
-    target_size = None
 
     if model_name in ["wrn", "wideresnet"]:
         if training_type == "diffusion":
@@ -176,7 +197,6 @@ def get_model(model_name: str,
                 device=device
             )
             display_name = "WRN-Diffusion"
-            target_size = None  # Native 224x224 resolution
         elif training_type == "ramp":
             base_model = build_ramp_model(
                 num_classes=num_classes,
@@ -186,7 +206,6 @@ def get_model(model_name: str,
                 device=device
             )
             display_name = "WRN-RAMP"
-            target_size = None  # Native 224x224 resolution
         else:
             raise ValueError(f"Unknown training_type '{training_type}' for WRN. Must be 'diffusion' or 'ramp'.")
 
@@ -197,7 +216,6 @@ def get_model(model_name: str,
             device=device
         )
         display_name = f"DINO-{training_type.upper()}"
-        target_size = None
 
     elif model_name == "cait":
         raise NotImplementedError("CaiT model architecture is not yet implemented.")

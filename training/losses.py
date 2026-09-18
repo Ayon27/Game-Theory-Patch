@@ -10,10 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-def _project_linf(x_adv: torch.Tensor, x_orig: torch.Tensor, eps: float) -> torch.Tensor:
-    """Projects x_adv onto the L_inf epsilon-ball around x_orig and clamps to [0, 1]."""
-    delta = torch.clamp(x_adv - x_orig, min=-eps, max=eps)
-    return torch.clamp(x_orig + delta, min=0.0, max=1.0)
+from attacks.attack_utils import project_linf as _project_linf
+from attacks.attack_suite import PatchAttackLoss
 
 
 class SmoothCrossEntropyLoss(nn.Module):
@@ -64,26 +62,6 @@ class PatchAnomalyLoss(nn.Module):
         return loss_per_patch.mean()
 
 
-class PatchAttackLoss(nn.Module):
-    """
-    Patch-level adversarial attack objective function.
-    Maximizes anomaly scores on normal background patches (inducing false alarms)
-    and suppresses anomaly scores on genuine defect patches (inducing missed detections).
-    """
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, patch_scores: torch.Tensor, patch_masks: torch.Tensor):
-        zeros_count = (patch_masks == 0).sum(dim=1)
-        non_zeros_count = (patch_masks != 0).sum(dim=1)
-
-        normal_loss = ((1.0 - patch_masks) * patch_scores).sum(dim=1) / (zeros_count + 1e-8)
-        anomalous_loss = (patch_masks * patch_scores).sum(dim=1) / (non_zeros_count + 1e-8)
-
-        # Loss to maximize: increase normal scores, decrease anomalous scores
-        loss_indiv = normal_loss - anomalous_loss
-        return loss_indiv, loss_indiv.sum()
-
 
 def track_bn_stats(model: nn.Module, track_stats: bool = True):
     """
@@ -93,6 +71,17 @@ def track_bn_stats(model: nn.Module, track_stats: bool = True):
     for module in model.modules():
         if isinstance(module, (nn.BatchNorm2d, nn.BatchNorm1d)):
             module.track_running_stats = track_stats
+
+
+def _unpack_outputs(out, mode: str = "both"):
+    """Normalize model output to (logits, patch_scores) tuple."""
+    if isinstance(out, tuple):
+        return out[0], out[1]
+    if mode == "image":
+        return out, None
+    if mode == "patch":
+        return None, out
+    return out, None
 
 
 def trades_loss(model: nn.Module,
@@ -119,37 +108,26 @@ def trades_loss(model: nn.Module,
     model.train()
     track_bn_stats(model, False)
 
-    # Disable BN tracking during perturbation generation
     x_orig = x_natural.clone().detach()
     delta = torch.empty_like(x_natural).uniform_(-epsilon, epsilon)
     x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
 
     # Precompute clean reference output (detached)
     with torch.no_grad():
-        clean_out = model(x_natural)
-        if mode == "image":
-            p_natural = F.softmax(clean_out if not isinstance(clean_out, tuple) else clean_out[0], dim=-1)
-        elif mode == "patch":
-            p_natural = torch.sigmoid(clean_out if not isinstance(clean_out, tuple) else clean_out[1])
-        else:
-            p_natural_img = F.softmax(clean_out[0], dim=-1)
-            p_natural_patch = torch.sigmoid(clean_out[1])
+        clean_logits, clean_scores = _unpack_outputs(model(x_natural), mode)
+        p_clean_img = F.softmax(clean_logits, dim=-1) if clean_logits is not None else None
+        p_clean_patch = torch.sigmoid(clean_scores) if clean_scores is not None else None
 
     # ─── Inner Maximization (TRADES Attack) ───
     for _ in range(perturb_steps):
         x_adv.requires_grad_(True)
-        out_adv = model(x_adv)
+        adv_logits, adv_scores = _unpack_outputs(model(x_adv), mode)
 
-        if mode == "image":
-            logits_adv = out_adv if not isinstance(out_adv, tuple) else out_adv[0]
-            loss_kl = criterion_kl(F.log_softmax(logits_adv, dim=-1), p_natural)
-        elif mode == "patch":
-            scores_adv = out_adv if not isinstance(out_adv, tuple) else out_adv[1]
-            loss_kl = F.binary_cross_entropy_with_logits(scores_adv, p_natural)
-        else:
-            logits_adv, scores_adv = out_adv
-            loss_kl = criterion_kl(F.log_softmax(logits_adv, dim=-1), p_natural_img) + \
-                      F.binary_cross_entropy_with_logits(scores_adv, p_natural_patch)
+        loss_kl = 0.0
+        if adv_logits is not None and p_clean_img is not None:
+            loss_kl = loss_kl + criterion_kl(F.log_softmax(adv_logits, dim=-1), p_clean_img)
+        if adv_scores is not None and p_clean_patch is not None:
+            loss_kl = loss_kl + F.binary_cross_entropy_with_logits(adv_scores, p_clean_patch)
 
         grad = torch.autograd.grad(loss_kl, x_adv)[0]
         x_adv = x_adv.detach() + step_size * torch.sign(grad.detach())
@@ -160,48 +138,27 @@ def trades_loss(model: nn.Module,
         model.eval()
 
     # ─── Outer Minimization (TRADES Objective) ───
-    outputs_clean = model(x_natural)
-    outputs_adv = model(x_adv)
+    logits_clean, scores_clean = _unpack_outputs(model(x_natural), mode)
+    logits_adv, scores_adv = _unpack_outputs(model(x_adv), mode)
 
-    if mode == "image":
-        logits_clean = outputs_clean if not isinstance(outputs_clean, tuple) else outputs_clean[0]
-        logits_adv = outputs_adv if not isinstance(outputs_adv, tuple) else outputs_adv[0]
+    loss_clean = 0.0
+    loss_robust = 0.0
+    if logits_clean is not None:
+        if y is not None:
+            loss_clean = loss_clean + criterion_ce(logits_clean, y)
+        loss_robust = loss_robust + criterion_kl(F.log_softmax(logits_adv, dim=-1), F.softmax(logits_clean, dim=-1).detach())
+    if scores_clean is not None:
+        if masks is not None:
+            loss_clean = loss_clean + criterion_patch_bce(scores_clean, masks)
+        loss_robust = loss_robust + F.binary_cross_entropy_with_logits(scores_adv, torch.sigmoid(scores_clean).detach())
 
-        loss_clean = criterion_ce(logits_clean, y) if y is not None else 0.0
-        loss_robust = criterion_kl(F.log_softmax(logits_adv, dim=-1), F.softmax(logits_clean, dim=-1).detach())
-        loss_total = loss_clean + beta * loss_robust
-
-    elif mode == "patch":
-        scores_clean = outputs_clean if not isinstance(outputs_clean, tuple) else outputs_clean[1]
-        scores_adv = outputs_adv if not isinstance(outputs_adv, tuple) else outputs_adv[1]
-
-        loss_clean = criterion_patch_bce(scores_clean, masks) if masks is not None else 0.0
-        loss_robust = F.binary_cross_entropy_with_logits(scores_adv, torch.sigmoid(scores_clean).detach())
-        loss_total = loss_clean + beta * loss_robust
-
-    else:  # 'both'
-        logits_clean, scores_clean = outputs_clean
-        logits_adv, scores_adv = outputs_adv
-
-        loss_clean_img = criterion_ce(logits_clean, y) if y is not None else 0.0
-        loss_clean_patch = criterion_patch_bce(scores_clean, masks) if masks is not None else 0.0
-        loss_clean = loss_clean_img + loss_clean_patch
-
-        loss_robust_img = criterion_kl(F.log_softmax(logits_adv, dim=-1), F.softmax(logits_clean, dim=-1).detach())
-        loss_robust_patch = F.binary_cross_entropy_with_logits(scores_adv, torch.sigmoid(scores_clean).detach())
-        loss_robust = loss_robust_img + loss_robust_patch
-
-        loss_total = loss_clean + beta * loss_robust
+    loss_total = loss_clean + beta * loss_robust
 
     c_loss = float(loss_clean.item()) if isinstance(loss_clean, torch.Tensor) else float(loss_clean)
     r_loss = float(loss_robust.item()) if isinstance(loss_robust, torch.Tensor) else float(loss_robust)
-    t_loss = float(loss_total.item())
     metrics = {
-        "loss_total": t_loss,
-        "loss": t_loss,
-        "loss_clean": c_loss,
+        "loss_total": float(loss_total.item()),
         "clean_loss": c_loss,
-        "loss_robust": r_loss,
         "robust_loss": r_loss,
     }
     return loss_total, metrics
@@ -221,16 +178,10 @@ class UnifiedLoss(nn.Module):
         self.patch_loss_fn = PatchAnomalyLoss()
 
     def forward(self, model_outputs, image_labels=None, patch_masks=None):
-        if self.mode == "image":
-            logits = model_outputs if not isinstance(model_outputs, tuple) else model_outputs[0]
-            return self.ce_loss_fn(logits, image_labels)
-
-        elif self.mode == "patch":
-            patch_scores = model_outputs if not isinstance(model_outputs, tuple) else model_outputs[1]
-            return self.patch_loss_fn(patch_scores, patch_masks)
-
-        else:  # 'both'
-            logits, patch_scores = model_outputs
-            loss_img = self.ce_loss_fn(logits, image_labels) if image_labels is not None else 0.0
-            loss_patch = self.patch_loss_fn(patch_scores, patch_masks) if patch_masks is not None else 0.0
-            return self.alpha_image * loss_img + self.alpha_patch * loss_patch
+        logits, patch_scores = _unpack_outputs(model_outputs, self.mode)
+        loss = 0.0
+        if logits is not None and image_labels is not None:
+            loss = loss + self.alpha_image * self.ce_loss_fn(logits, image_labels)
+        if patch_scores is not None and patch_masks is not None:
+            loss = loss + self.alpha_patch * self.patch_loss_fn(patch_scores, patch_masks)
+        return loss
