@@ -66,14 +66,15 @@ def format_markdown_report(results: Dict[str, Any], dataset: str, model_name: st
     lines.append("## Summary Table\n")
 
     if has_both:
-        lines.append("| Class | WA Accuracy (%) | Last Accuracy (%) | Delta Acc | WA Img AUROC (%) | Last Img AUROC (%) | WA Pix AUROC (%) | Last Pix AUROC (%) |")
-        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+        lines.append("| Class | WA Head Acc (%) | WA Top-K Acc (%) | Last Head Acc (%) | Delta Head | WA Img AUROC (%) | Last Img AUROC (%) | WA Pix AUROC (%) | Last Pix AUROC (%) |")
+        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
         for cls, data in results.get("classes", {}).items():
             wa, last = data.get("wa", {}), data.get("last", {})
             delta = wa.get("accuracy", 0.0) - last.get("accuracy", 0.0)
             sign = "+" if delta > 0 else ""
             lines.append(
-                f"| `{cls}` | **{wa.get('accuracy', 0.0):.2f}%** | {last.get('accuracy', 0.0):.2f}% | {sign}{delta:.2f}% | "
+                f"| `{cls}` | **{wa.get('accuracy', 0.0):.2f}%** | **{wa.get('topk_accuracy', wa.get('accuracy', 0.0)):.2f}%** | "
+                f"{last.get('accuracy', 0.0):.2f}% | {sign}{delta:.2f}% | "
                 f"**{wa.get('image_auroc', 0.0):.2f}%** | {last.get('image_auroc', 0.0):.2f}% | "
                 f"**{wa.get('pixel_auroc', 0.0):.2f}%** | {last.get('pixel_auroc', 0.0):.2f}% |"
             )
@@ -81,23 +82,26 @@ def format_markdown_report(results: Dict[str, Any], dataset: str, model_name: st
         delta = mean_wa.get("accuracy", 0.0) - mean_last.get("accuracy", 0.0)
         sign = "+" if delta > 0 else ""
         lines.append(
-            f"| **MEAN** | **{mean_wa.get('accuracy', 0.0):.2f}%** | {mean_last.get('accuracy', 0.0):.2f}% | **{sign}{delta:.2f}%** | "
+            f"| **MEAN** | **{mean_wa.get('accuracy', 0.0):.2f}%** | **{mean_wa.get('topk_accuracy', mean_wa.get('accuracy', 0.0)):.2f}%** | "
+            f"{mean_last.get('accuracy', 0.0):.2f}% | **{sign}{delta:.2f}%** | "
             f"**{mean_wa.get('image_auroc', 0.0):.2f}%** | {mean_last.get('image_auroc', 0.0):.2f}% | "
             f"**{mean_wa.get('pixel_auroc', 0.0):.2f}%** | {mean_last.get('pixel_auroc', 0.0):.2f}% |"
         )
     else:
         ck_type = results.get("checkpoint_type", "wa")
-        lines.append("| Class | Accuracy (%) | Normal Acc (%) | Anomaly Acc (%) | F1 (%) | Img AUROC (%) | Pix AUROC (%) |")
-        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|")
+        lines.append("| Class | Head Acc (%) | Top-K Acc (%) | Normal Acc (%) | Anomaly Acc (%) | F1 (%) | Img AUROC (%) | Pix AUROC (%) |")
+        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
         for cls, data in results.get("classes", {}).items():
             m = data.get(ck_type, {})
             lines.append(
-                f"| `{cls}` | **{m.get('accuracy', 0.0):.2f}%** | {m.get('normal_acc', 0.0):.2f}% | {m.get('anomaly_acc', 0.0):.2f}% | "
+                f"| `{cls}` | **{m.get('accuracy', 0.0):.2f}%** | **{m.get('topk_accuracy', m.get('accuracy', 0.0)):.2f}%** | "
+                f"{m.get('normal_acc', 0.0):.2f}% | {m.get('anomaly_acc', 0.0):.2f}% | "
                 f"{m.get('f1', 0.0):.2f}% | {m.get('image_auroc', 0.0):.2f}% | {m.get('pixel_auroc', 0.0):.2f}% |"
             )
         mean_m = results.get("mean", {}).get(ck_type, {})
         lines.append(
-            f"| **MEAN** | **{mean_m.get('accuracy', 0.0):.2f}%** | {mean_m.get('normal_acc', 0.0):.2f}% | {mean_m.get('anomaly_acc', 0.0):.2f}% | "
+            f"| **MEAN** | **{mean_m.get('accuracy', 0.0):.2f}%** | **{mean_m.get('topk_accuracy', mean_m.get('accuracy', 0.0)):.2f}%** | "
+            f"{mean_m.get('normal_acc', 0.0):.2f}% | {mean_m.get('anomaly_acc', 0.0):.2f}% | "
             f"{mean_m.get('f1', 0.0):.2f}% | {mean_m.get('image_auroc', 0.0):.2f}% | {mean_m.get('pixel_auroc', 0.0):.2f}% |"
         )
 
@@ -165,7 +169,9 @@ def run_evaluation(args):
                     model_name=model_name, training_type=training_type,
                     mode="both", num_classes=2, image_size=image_size,
                     device=device, checkpoint_path=ckpt_path,
-                    target_size=config.get("target_size", None)
+                    target_size=config.get("target_size", None),
+                    pretrained=config.get("pretrained", False),
+                    triage_mode=config.get("triage_mode", "both")
                 )
 
                 t0 = time.time()
@@ -175,8 +181,9 @@ def run_evaluation(args):
                 dur = time.time() - t0
 
                 results["classes"][cls][ck] = metrics
+                topk_str = f"TopK: {metrics.get('topk_accuracy', 0):6.2f}% | " if "topk_accuracy" in metrics else ""
                 logger.info(
-                    f"  [{ck.upper():4s}] Acc: {metrics.get('accuracy', 0):6.2f}% | "
+                    f"  [{ck.upper():4s}] Head: {metrics.get('accuracy', 0):6.2f}% | {topk_str}"
                     f"Normal: {metrics.get('normal_acc', 0):6.2f}% | "
                     f"Anom: {metrics.get('anomaly_acc', 0):6.2f}% | "
                     f"F1: {metrics.get('f1', 0):5.2f}% | "
@@ -201,7 +208,7 @@ def run_evaluation(args):
     logger.info("\n" + "=" * 78)
     logger.info("AGGREGATE BENCHMARK RESULTS")
 
-    metric_keys = ["accuracy", "normal_acc", "anomaly_acc", "f1", "image_auroc", "pixel_auroc"]
+    metric_keys = ["accuracy", "topk_accuracy", "normal_acc", "anomaly_acc", "f1", "image_auroc", "pixel_auroc"]
 
     for ck in eval_checkpoints:
         class_metrics = [results["classes"][c][ck] for c in results["classes"] if ck in results["classes"][c]]

@@ -46,17 +46,20 @@ class SmoothCrossEntropyLoss(nn.Module):
 
 class PatchAnomalyLoss(nn.Module):
     """
-    Binary Cross-Entropy loss over spatial patch scores.
+    Binary Cross-Entropy loss over spatial patch scores with positive class weighting.
     Normal patches have target 0.0, anomalous patches have target 1.0.
+    pos_weight balances rare anomaly patches (~2-5%) against normal patches (~95-98%).
     """
-    def __init__(self, pos_weight: float = 1.0):
+    def __init__(self, pos_weight: float = 25.0):
         super().__init__()
-        self.pos_weight = pos_weight
+        self.pos_weight = float(pos_weight)
 
     def forward(self, patch_scores: torch.Tensor, patch_masks: torch.Tensor) -> torch.Tensor:
+        pos_w = torch.tensor([self.pos_weight], device=patch_scores.device, dtype=patch_scores.dtype) if self.pos_weight != 1.0 else None
         loss_per_patch = F.binary_cross_entropy_with_logits(
             patch_scores,
             patch_masks,
+            pos_weight=pos_w,
             reduction='none'
         )
         return loss_per_patch.mean()
@@ -91,8 +94,9 @@ def trades_loss(model: nn.Module,
                 step_size: float = 2.0 / 255.0,
                 epsilon: float = 8.0 / 255.0,
                 perturb_steps: int = 10,
-                beta: float = 5.0,
-                label_smoothing: float = 0.1,
+                beta: float = 1.0,
+                label_smoothing: float = 0.0,
+                pos_weight: float = 25.0,
                 mode: str = "both") -> Tuple[torch.Tensor, dict]:
     """
     TRADES Training Loss formulation adapted from DM-Improves-AT (Wang et al., 2023).
@@ -100,9 +104,9 @@ def trades_loss(model: nn.Module,
         L_trades = L_clean(x_natural) + beta * L_robust(x_adv, x_natural)
     where x_adv maximizes the KL divergence between clean and perturbed predictions.
     """
-    criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing)
+    criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
     criterion_kl = nn.KLDivLoss(reduction='batchmean')
-    criterion_patch_bce = PatchAnomalyLoss()
+    criterion_patch_bce = PatchAnomalyLoss(pos_weight=pos_weight)
 
     was_training = model.training
     model.train()
@@ -169,13 +173,13 @@ class UnifiedLoss(nn.Module):
     Unified loss handler that dispatches to image classification (CE),
     patch anomaly scoring (BCE), or both, maintaining strict consistency.
     """
-    def __init__(self, mode: str = "both", alpha_patch: float = 1.0, alpha_image: float = 1.0, label_smoothing: float = 0.0):
+    def __init__(self, mode: str = "both", alpha_patch: float = 1.0, alpha_image: float = 1.0, label_smoothing: float = 0.0, pos_weight: float = 25.0):
         super().__init__()
         self.mode = mode
         self.alpha_patch = alpha_patch
         self.alpha_image = alpha_image
         self.ce_loss_fn = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
-        self.patch_loss_fn = PatchAnomalyLoss()
+        self.patch_loss_fn = PatchAnomalyLoss(pos_weight=pos_weight)
 
     def forward(self, model_outputs, image_labels=None, patch_masks=None):
         logits, patch_scores = _unpack_outputs(model_outputs, self.mode)

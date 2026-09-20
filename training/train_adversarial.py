@@ -60,8 +60,9 @@ def train_epoch_trades(model,
                        global_step: int = 0,
                        epsilon_train: float = 8.0 / 255.0,
                        step_train: int = 10,
-                       beta: float = 5.0,
-                       label_smoothing: float = 0.1,
+                       beta: float = 1.0,
+                       label_smoothing: float = 0.0,
+                       pos_weight: float = 25.0,
                        clip_grad: float = 1.0,
                        mode: str = "both",
                        patch_size: int = 14,
@@ -105,6 +106,7 @@ def train_epoch_trades(model,
                 perturb_steps=step_train,
                 beta=beta,
                 label_smoothing=label_smoothing,
+                pos_weight=pos_weight,
                 mode=mode
             )
             scaled_norm = 0.5 * loss_norm
@@ -133,6 +135,7 @@ def train_epoch_trades(model,
                 perturb_steps=step_train,
                 beta=beta,
                 label_smoothing=label_smoothing,
+                pos_weight=pos_weight,
                 mode=mode
             )
             scaled_anom = 0.5 * loss_anom
@@ -281,9 +284,10 @@ def run_adversarial_training(config: dict):
     lr = config.get("lr", 0.001)
     weight_decay = config.get("weight_decay", 5e-4)
     training_mode = config.get("training_mode", "trades").lower()
-    beta = config.get("beta", 5.0)
+    beta = config.get("beta", 1.0)
     tau = config.get("tau", 0.995)
-    label_smoothing = config.get("ls", 0.1)
+    label_smoothing = config.get("ls", 0.0)
+    pos_weight = config.get("pos_weight", 25.0)
     optimizer_type = config.get("optimizer", "sgd").lower()
     clip_grad = config.get("clip_grad", 1.0)
     step_train = config.get("step_train", 10)
@@ -301,7 +305,7 @@ def run_adversarial_training(config: dict):
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
     print(f"Mode: {mode} | Batch Size: {batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
-        print(f"TRADES Beta: {beta} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
+        print(f"TRADES Beta: {beta} | Pos Weight: {pos_weight} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
     print(f"PGD Steps: {step_train} | Epsilon: {epsilon_train * 255:.1f}/255 | Clip Grad: {clip_grad}")
     print(f"Outputs: {save_path_last} | {save_path_wa}")
     print("=" * 75)
@@ -390,7 +394,7 @@ def run_adversarial_training(config: dict):
 
     # 5. Setup Weight Averaging (WA) for DM-Improves-AT
     wa_helper = WeightAveraging(expert_wrapper, tau=tau) if training_mode == "trades" else None
-    criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing)
+    criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing, pos_weight=pos_weight)
 
     # 6. Training Loop
     start_time = time.time()
@@ -410,6 +414,7 @@ def run_adversarial_training(config: dict):
                 step_train=step_train,
                 beta=beta,
                 label_smoothing=label_smoothing,
+                pos_weight=pos_weight,
                 clip_grad=clip_grad,
                 mode=mode,
                 patch_size=patch_size,
@@ -438,16 +443,16 @@ def run_adversarial_training(config: dict):
 
         scheduler.step()
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
-            print(f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {epoch_loss:.5f} - LR: {scheduler.get_last_lr()[0]:.6f}")
+            print(f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {epoch_loss:.5f} - LR: {scheduler.get_last_lr()[0]:.6f}", flush=True)
 
         # Checkpoint saving
         if epoch % config.get("save_checkpoint_interval", 20) == 0 or epoch == epochs:
             torch.save(expert_wrapper.model.state_dict(), save_path_last)
-            print(f"Saved standard model checkpoint to {save_path_last}")
+            print(f"Saved standard model checkpoint to {save_path_last}", flush=True)
             if wa_helper is not None:
                 wa_helper.update_bn(train_loader, device=device)
                 torch.save(wa_helper.get_model().model.state_dict(), save_path_wa)
-                print(f"Saved WA (Weight Averaged) model checkpoint to {save_path_wa}")
+                print(f"Saved WA (Weight Averaged) model checkpoint to {save_path_wa}", flush=True)
 
     elapsed = time.time() - start_time
     print(f"\nTraining completed in {elapsed / 60:.2f} minutes.")

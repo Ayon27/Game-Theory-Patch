@@ -36,6 +36,7 @@ class DINOFeatureExtractor(nn.Module):
                  feature_layer_indices: list = None,
                  reg_layer_indices: list = None,
                  image_size: int = 224,
+                 pretrained: bool = True,
                  device: str = "cpu"):
         super().__init__()
         self.feature_layer_indices = feature_layer_indices or [12]
@@ -48,7 +49,7 @@ class DINOFeatureExtractor(nn.Module):
 
         self.pretrained_model = timm.create_model(
             hf_path,
-            pretrained=False,
+            pretrained=pretrained,
             num_classes=0,
             img_size=image_size
         )
@@ -141,6 +142,7 @@ class DINOPatchGuard(nn.Module):
                  dsc_layers: int = 1,
                  dsc_heads: int = 4,
                  mode: str = "both",
+                 pretrained: bool = True,
                  device: str = "cpu"):
         super().__init__()
         self.mode = mode
@@ -150,6 +152,7 @@ class DINOPatchGuard(nn.Module):
             feature_layer_indices=[12],
             reg_layer_indices=[6, 9, 12],
             image_size=image_size,
+            pretrained=pretrained,
             device=device
         )
         embed_dim = self.feature_extractor.embed_dim
@@ -191,11 +194,13 @@ class DINOPatchGuard(nn.Module):
 
 def build_dino_model(image_size: int = 224,
                      mode: str = "both",
+                     pretrained: bool = True,
                      device: str = "cpu") -> DINOPatchGuard:
     """Builds and returns the DINOv2 baseline model."""
     model = DINOPatchGuard(
         image_size=image_size,
         mode=mode,
+        pretrained=pretrained,
         device=device
     )
     return model.to(device)

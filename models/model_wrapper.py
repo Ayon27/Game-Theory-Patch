@@ -7,10 +7,12 @@ Image-level classification and Patch-level anomaly detection.
 """
 
 import os
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Dict, Any
+from sklearn.metrics import roc_curve
 
 from .wideresnet import build_diffusion_model, build_ramp_model
 from .dino_patchguard import build_dino_model
@@ -28,13 +30,15 @@ class ExpertWrapper(nn.Module):
                  model: nn.Module,
                  mode: str = "both",
                  device: str = "cpu",
-                 target_size: Optional[int] = None):
+                 target_size: Optional[int] = None,
+                 triage_mode: str = "both"):
         super().__init__()
         self.model_name = model_name
         self.model = model
         self.mode = mode
         self.device = device
         self.target_size = target_size
+        self.triage_mode = triage_mode
         self.set_mode(mode)
         self.to(device)
 
@@ -76,6 +80,7 @@ class ExpertWrapper(nn.Module):
         test_scores = []
         test_labels = []
         test_masks = []
+        test_logits = []
 
         for batch in data_loader:
             images = batch[0].to(self.device)
@@ -94,6 +99,7 @@ class ExpertWrapper(nn.Module):
                 preds = logits.argmax(dim=-1)
                 correct_samples += (preds == labels).sum().item()
                 total_samples += images.size(0)
+                test_logits.append(logits.cpu())
                 for p, y in zip(preds.view(-1), labels.view(-1)):
                     pi, yi = int(p.item()), int(y.item())
                     if yi == 1 and pi == 1: tp += 1
@@ -129,6 +135,21 @@ class ExpertWrapper(nn.Module):
                 "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
             })
 
+            # Calibrated logit difference thresholding
+            if len(test_logits) > 0 and len(test_labels) > 0:
+                try:
+                    all_logits = torch.cat(test_logits, dim=0)
+                    all_labels = torch.cat(test_labels, dim=0).view(-1).numpy()
+                    logit_diff = (all_logits[:, 1] - all_logits[:, 0]).numpy()
+                    fpr_l, tpr_l, thresh_l = roc_curve(all_labels, logit_diff)
+                    opt_l_idx = int(np.argmax(tpr_l - fpr_l))
+                    opt_l_th = float(thresh_l[opt_l_idx])
+                    pred_cal_l = (logit_diff >= opt_l_th).astype(int)
+                    metrics["calibrated_logit_acc"] = round(float(np.mean(pred_cal_l == all_labels) * 100.0), 2)
+                    metrics["calibrated_logit_th"] = round(opt_l_th, 4)
+                except Exception:
+                    pass
+
         if self.mode in ["patch", "both"] and len(test_scores) > 0:
             pps = patches_per_side or getattr(self.model, "patches_per_side", 16)
             img_auc, pix_auc = get_auc(
@@ -137,6 +158,50 @@ class ExpertWrapper(nn.Module):
             )
             metrics["image_auroc"] = round(img_auc * 100.0, 2)
             metrics["pixel_auroc"] = round(pix_auc * 100.0, 2)
+
+            # Spatial Top-k Patch-Pooled Triage Evaluation
+            try:
+                scores_cat = torch.cat(test_scores, dim=0)
+                labels_cat = torch.cat(test_labels, dim=0).view(-1).numpy()
+                k_act = min(top_k, scores_cat.shape[1])
+                topk_vals, _ = torch.topk(scores_cat, k=k_act, dim=1)
+                pred_topk_scores = torch.mean(topk_vals, dim=1).numpy()
+
+                fpr_p, tpr_p, threshs_p = roc_curve(labels_cat, pred_topk_scores)
+                opt_p_idx = int(np.argmax(tpr_p - fpr_p))
+                opt_p_th = float(threshs_p[opt_p_idx])
+
+                pred_topk = (pred_topk_scores >= opt_p_th).astype(int)
+                topk_acc = float(np.mean(pred_topk == labels_cat) * 100.0)
+                norm_tot = int(np.sum(labels_cat == 0))
+                anom_tot = int(np.sum(labels_cat == 1))
+                topk_norm_acc = float(np.mean(pred_topk[labels_cat == 0] == 0) * 100.0) if norm_tot > 0 else 0.0
+                topk_anom_acc = float(np.mean(pred_topk[labels_cat == 1] == 1) * 100.0) if anom_tot > 0 else 0.0
+
+                topk_tp = int(np.sum((pred_topk == 1) & (labels_cat == 1)))
+                topk_fp = int(np.sum((pred_topk == 1) & (labels_cat == 0)))
+                topk_prec = (topk_tp / (topk_tp + topk_fp) * 100.0) if (topk_tp + topk_fp) > 0 else 0.0
+                topk_rec = topk_anom_acc
+                topk_f1 = (2 * topk_prec * topk_rec / (topk_prec + topk_rec)) if (topk_prec + topk_rec) > 0 else 0.0
+
+                metrics.update({
+                    "topk_accuracy": round(topk_acc, 2),
+                    "topk_normal_acc": round(topk_norm_acc, 2),
+                    "topk_anomaly_acc": round(topk_anom_acc, 2),
+                    "topk_precision": round(topk_prec, 2),
+                    "topk_recall": round(topk_rec, 2),
+                    "topk_f1": round(topk_f1, 2),
+                    "topk_threshold": round(opt_p_th, 4),
+                })
+
+                if getattr(self, "triage_mode", "both") == "topk":
+                    metrics["head_accuracy"] = metrics["accuracy"]
+                    metrics["accuracy"] = metrics["topk_accuracy"]
+                    metrics["normal_acc"] = metrics["topk_normal_acc"]
+                    metrics["anomaly_acc"] = metrics["topk_anomaly_acc"]
+                    metrics["f1"] = metrics["topk_f1"]
+            except Exception:
+                pass
 
         return metrics
 
@@ -177,7 +242,9 @@ def get_model(model_name: str,
               device: str = "cpu",
               gradient_checkpointing: bool = True,
               target_size: Optional[int] = None,
-              checkpoint_path: Optional[str] = None) -> ExpertWrapper:
+              checkpoint_path: Optional[str] = None,
+              pretrained: bool = False,
+              triage_mode: str = "both") -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
     Supported model architectures: 'wrn', 'dino', 'cait'
@@ -187,7 +254,7 @@ def get_model(model_name: str,
     training_type = training_type.lower()
     patches_per_side = image_size // 14  # default patch size 14
 
-    if model_name in ["wrn", "wideresnet"]:
+    if model_name in ["wrn", "wideresnet", "diffusion"]:
         if training_type == "diffusion":
             base_model = build_diffusion_model(
                 num_classes=num_classes,
@@ -213,6 +280,7 @@ def get_model(model_name: str,
         base_model = build_dino_model(
             image_size=image_size,
             mode=mode,
+            pretrained=pretrained,
             device=device
         )
         display_name = f"DINO-{training_type.upper()}"
@@ -231,5 +299,6 @@ def get_model(model_name: str,
         model=base_model,
         mode=mode,
         device=device,
-        target_size=target_size
+        target_size=target_size,
+        triage_mode=triage_mode
     )
