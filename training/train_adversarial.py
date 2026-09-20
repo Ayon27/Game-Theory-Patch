@@ -460,18 +460,18 @@ def run_adversarial_training(config: dict):
         print("-" * 75)
         try:
             last_metrics = expert_wrapper.evaluate_dataloader(test_loader)
-            print(f"[{class_name.upper()} - LAST] Clean Acc: {last_metrics.get('accuracy', 0.0)*100:.2f}% | "
-                  f"Img AUROC: {last_metrics.get('image_auroc', 0.0)*100:.2f}% | "
-                  f"Pix AUROC: {last_metrics.get('pixel_auroc', 0.0)*100:.2f}%")
+            print(f"[{class_name.upper()} - LAST] Clean Acc: {last_metrics.get('accuracy', 0.0):.2f}% | "
+                  f"Img AUROC: {last_metrics.get('image_auroc', 0.0):.2f}% | "
+                  f"Pix AUROC: {last_metrics.get('pixel_auroc', 0.0):.2f}%")
 
             if wa_helper is not None:
                 wa_expert = wa_helper.get_model()
                 wa_metrics = wa_expert.evaluate_dataloader(test_loader)
-                delta_acc = (wa_metrics.get('accuracy', 0.0) - last_metrics.get('accuracy', 0.0)) * 100
+                delta_acc = wa_metrics.get('accuracy', 0.0) - last_metrics.get('accuracy', 0.0)
                 sign = "+" if delta_acc > 0 else ""
-                print(f"[{class_name.upper()} - WA  ] Clean Acc: {wa_metrics.get('accuracy', 0.0)*100:.2f}% | "
-                      f"Img AUROC: {wa_metrics.get('image_auroc', 0.0)*100:.2f}% | "
-                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0)*100:.2f}% | WA Gain: {sign}{delta_acc:.2f}%")
+                print(f"[{class_name.upper()} - WA  ] Clean Acc: {wa_metrics.get('accuracy', 0.0):.2f}% | "
+                      f"Img AUROC: {wa_metrics.get('image_auroc', 0.0):.2f}% | "
+                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0):.2f}% | WA Gain: {sign}{delta_acc:.2f}%")
         except Exception as e:
             print(f"[WARNING] Post-training clean evaluation encountered an error: {e}")
         print("-" * 75 + "\n")
