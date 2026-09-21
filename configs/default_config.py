@@ -95,58 +95,73 @@ DEFAULT_CONFIG = {
 
 
 def add_common_cli_arguments(parser):
-    """Adds standardized CLI arguments to an argparse.ArgumentParser."""
+    """Adds standardized CLI arguments using DEFAULT_CONFIG as single source of truth."""
     import argparse
     D = DEFAULT_CONFIG
-    # Data & Dataset
+
+    # Dataset & Data Loading
     parser.add_argument("--dataset", type=str, default=D["dataset"], choices=["visa", "mvtec"], help="Target dataset.")
     parser.add_argument("--class_name", type=str, default=D["class_name"], help="Target class name or 'all'.")
     parser.add_argument("--classes", type=str, nargs="+", default=None, help="Specific list of classes to process.")
     parser.add_argument("--data_dir", type=str, default=D["data_dir"], help="Root dataset directory.")
     parser.add_argument("--image_size", type=int, default=D["image_size"], help="Spatial image resolution.")
-    parser.add_argument("--batch_size", type=int, default=D["train_batch_size"], help="Batch size.")
+    parser.add_argument("--train_batch_size", type=int, default=D["train_batch_size"], help="Training batch size.")
+    parser.add_argument("--test_batch_size", type=int, default=D["test_batch_size"], help="Testing batch size.")
+    parser.add_argument("--num_workers", type=int, default=D["num_workers"], help="DataLoader worker processes.")
     parser.add_argument("--samples", type=int, default=D["samples"], help="Test samples (-1 for all).")
     parser.add_argument("--seed", type=int, default=D["seed"], help="Random seed.")
-    parser.add_argument("--num_workers", type=int, default=D["num_workers"], help="DataLoader worker processes.")
 
-    # Model & Mode
+    # Model & Task Formulation
     parser.add_argument("--model_name", type=str, default=D["model_name"], help="Model architecture ('wrn', 'dino').")
     parser.add_argument("--training_type", type=str, default=D["training_type"], choices=["standard", "ramp"], help="Training type.")
     parser.add_argument("--mode", type=str, default=D["mode"], choices=["image", "patch", "both"], help="Output mode.")
-    parser.add_argument("--target_size", type=int, default=D["target_size"], help="Optional target downsample size (e.g. 32). Default: None (native image_size).")
+    parser.add_argument("--num_classes", type=int, default=D["num_classes"], help="Number of classes.")
+    parser.add_argument("--patch_size", type=int, default=D["patch_size"], help="Patch size in pixels.")
+    parser.add_argument("--target_size", type=int, default=D["target_size"], help="Optional target downsample size (e.g. 32).")
     parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
 
-    # Training & Attack Hyperparameters
+    # Adversarial Training (DM-Improves-AT & PGD-AT)
     parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at"], help="Training mode.")
-    parser.add_argument("--beta", type=float, default=D["beta"], help="TRADES beta.")
-    parser.add_argument("--tau", type=float, default=D["tau"], help="Weight Averaging decay tau.")
-    parser.add_argument("--ls", type=float, default=D["ls"], help="Label smoothing factor.")
-    parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
-    parser.add_argument("--clip_grad", type=float, default=D["clip_grad"], help="Gradient clipping max norm.")
-    parser.add_argument("--eps", "--epsilon", type=float, default=8.0, dest="epsilon_int", help="Perturbation budget (8 for 8/255).")
-    parser.add_argument("--steps", type=int, default=D["step_test"], help="Attack steps for evaluation.")
-    parser.add_argument("--step_train", type=int, default=D["step_train"], help="Attack steps for training.")
     parser.add_argument("--epochs", type=int, default=D["epochs"], help="Total training epochs.")
     parser.add_argument("--lr", type=float, default=D["lr"], help="Learning rate.")
+    parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
     parser.add_argument("--weight_decay", type=float, default=D["weight_decay"], help="Weight decay.")
+    parser.add_argument("--beta", type=float, default=D["beta"], help="TRADES beta trade-off parameter.")
+    parser.add_argument("--tau", type=float, default=D["tau"], help="Weight Averaging decay tau.")
+    parser.add_argument("--ls", type=float, default=D["ls"], help="Label smoothing factor.")
+    parser.add_argument("--pos_weight", type=float, default=D["pos_weight"], help="Positive class weight for patch BCE.")
+    parser.add_argument("--clip_grad", type=float, default=D["clip_grad"], help="Gradient clipping max norm.")
+    parser.add_argument("--adv_train", action=argparse.BooleanOptionalAction, default=D["adv_train"], help="Enable/disable adversarial training.")
+    parser.add_argument("--step_train", type=int, default=D["step_train"], help="Attack steps during training.")
+    parser.add_argument("--epsilon_train", type=float, default=D["epsilon_train"], help="Perturbation budget for training.")
+    parser.add_argument("--use_pseudo_anomaly", action=argparse.BooleanOptionalAction, default=D["use_pseudo_anomaly"], help="Generate pseudo-anomalies.")
+    parser.add_argument("--use_amp", action=argparse.BooleanOptionalAction, default=D["use_amp"], help="Enable Native Mixed Precision (AMP).")
+    parser.add_argument("--amp_dtype", type=str, default=D["amp_dtype"], help="AMP dtype (bfloat16 or float16).")
+    parser.add_argument("--gradient_checkpointing", action=argparse.BooleanOptionalAction, default=D["gradient_checkpointing"], help="Enable/disable gradient checkpointing.")
+    parser.add_argument("--save_checkpoint_interval", type=int, default=D["save_checkpoint_interval"], help="Checkpoint save interval.")
     parser.add_argument("--checkpoint_dir", type=str, default=D["checkpoint_dir"], help="Checkpoint directory.")
-    parser.add_argument("--save_checkpoint_interval", type=int, default=D.get("save_checkpoint_interval", 20), help="Checkpoint save interval.")
-    
-    # Model Weights & Features
+    parser.add_argument("--eval_clean", action=argparse.BooleanOptionalAction, default=D["eval_clean"], help="Run clean eval after training.")
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=D["pretrained"], help="Use pretrained backbone weights.")
-    parser.add_argument("--no_pretrained", action="store_false", dest="pretrained", help="Disable pretrained weights.")
-    parser.add_argument("--pretrained_path", type=str, default=None, help="Path to custom pretrained checkpoint file.")
-    
-    # Hardware & Optimization Flags
-    parser.add_argument("--gradient-checkpointing", "--gradient_checkpointing", action=argparse.BooleanOptionalAction, default=D["gradient_checkpointing"], help="Enable/disable gradient checkpointing.")
-    parser.add_argument("--no_gradient_checkpointing", action="store_false", dest="gradient_checkpointing", help="Disable gradient checkpointing.")
-    parser.add_argument("--adv-train", "--adv_train", action=argparse.BooleanOptionalAction, default=D["adv_train"], help="Enable/disable adversarial training.")
-    parser.add_argument("--eval-clean", "--eval_clean", action=argparse.BooleanOptionalAction, default=D["eval_clean"], help="Run clean eval after training.")
-    parser.add_argument("--no_eval_clean", action="store_false", dest="eval_clean", help="Disable clean eval.")
-    parser.add_argument("--pos_weight", type=float, default=D.get("pos_weight", 25.0), help="Positive class weight for patch BCE.")
-    parser.add_argument("--triage_mode", type=str, default=D.get("triage_mode", "both"), choices=["both", "topk", "head"], help="Triage evaluation mode.")
+    parser.add_argument("--pretrained_path", type=str, default=D["pretrained_path"], help="Path to custom pretrained checkpoint file.")
+    parser.add_argument("--triage_mode", type=str, default=D["triage_mode"], choices=["both", "topk", "head"], help="Triage evaluation mode.")
+
+    # Adversarial Evaluation & Attacks
     parser.add_argument("--attack_type", type=str, default=D["attack_type"],
                         choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"], help="Attack type.")
+    parser.add_argument("--step_test", type=int, default=D["step_test"], help="Attack steps during evaluation.")
+    parser.add_argument("--epsilon_test", type=float, default=D["epsilon_test"], help="Perturbation budget for evaluation.")
+    parser.add_argument("--step_size", type=float, default=D["step_size"], help="Step size per attack iteration.")
+    parser.add_argument("--apgd_n_iter", type=int, default=D["apgd_n_iter"], help="APGD iteration budget.")
+    parser.add_argument("--apgd_restarts", type=int, default=D["apgd_restarts"], help="APGD random restarts.")
+    parser.add_argument("--ae_saga_samples", type=int, default=D["ae_saga_samples"], help="EOT sample count for AE-SAGA.")
+
+    # Game-Theoretic Framework (GaME)
+    parser.add_argument("--game_n", type=int, default=D["game_n"], help="Max defense subset ensemble size.")
+    parser.add_argument("--aggregation", type=str, default=D["aggregation"],
+                        choices=["softmax_avg", "majority_vote", "topk_patch_avg"], help="Ensemble aggregation strategy.")
+    parser.add_argument("--defense_pool", type=str, nargs="+", default=D["defense_pool"], help="Models in defense candidate pool.")
+    parser.add_argument("--top_k_patch", type=int, default=D["top_k_patch"], help="Top-k patches averaged for patch-to-image score.")
+
     return parser
 
 
@@ -163,17 +178,11 @@ def set_seed(seed: int = 42):
 
 
 def parse_and_merge_config(cli_args):
-    """Merges parsed CLI arguments with default config dictionary."""
+    """Merges parsed CLI arguments with default config dictionary. DEFAULT_CONFIG is the single source of truth."""
     config = DEFAULT_CONFIG.copy()
     for k, v in vars(cli_args).items():
-        if v is not None:
+        if v is not None and k in config:
             config[k] = v
-
-    # Convert integer-based epsilon (e.g. 8) to normalized float (8/255)
-    if "epsilon_int" in config:
-        config["epsilon"] = config["epsilon_int"] / 255.0
-        config["epsilon_test"] = config["epsilon_int"] / 255.0
-        config["epsilon_train"] = config["epsilon_int"] / 255.0
 
     # Initialize seed globally and enable TF32 matmul precision
     set_seed(config.get("seed", 42))

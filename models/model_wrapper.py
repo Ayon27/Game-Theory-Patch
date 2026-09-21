@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from typing import Optional, Dict, Any
 from sklearn.metrics import roc_curve
 
+from configs.default_config import DEFAULT_CONFIG
 from .wideresnet import build_wrn_model, build_ramp_model
 from .dino_patchguard import build_dino_model
 from datasets.utils import get_auc
@@ -28,10 +29,10 @@ class ExpertWrapper(nn.Module):
     def __init__(self,
                  model_name: str,
                  model: nn.Module,
-                 mode: str = "both",
-                 device: str = "cpu",
-                 target_size: Optional[int] = None,
-                 triage_mode: str = "both"):
+                 mode: str = DEFAULT_CONFIG["mode"],
+                 device: str = DEFAULT_CONFIG["device"],
+                 target_size: Optional[int] = DEFAULT_CONFIG["target_size"],
+                 triage_mode: str = DEFAULT_CONFIG["triage_mode"]):
         super().__init__()
         self.model_name = model_name
         self.model = model
@@ -66,7 +67,7 @@ class ExpertWrapper(nn.Module):
         return self(x)
 
     @torch.no_grad()
-    def evaluate_dataloader(self, data_loader, top_k: int = 3, patches_per_side: int = None) -> Dict[str, Any]:
+    def evaluate_dataloader(self, data_loader, top_k: int = DEFAULT_CONFIG["top_k_patch"], patches_per_side: int = None) -> Dict[str, Any]:
         """
         Evaluates the model over an entire DataLoader.
         Returns accuracy, confusion matrix, F1, normal/anomaly accuracy,
@@ -234,18 +235,18 @@ def load_model_weights(model: nn.Module, checkpoint_path: str, device: str = "cp
     print(f"Loaded weights into {model.__class__.__name__} from {checkpoint_path}")
 
 
-def get_model(model_name: str,
-              training_type: str = "standard",
-              mode: str = "both",
-              num_classes: int = 2,
-              image_size: int = 224,
-              device: str = "cpu",
-              gradient_checkpointing: bool = False,
-              target_size: Optional[int] = None,
+def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
+              training_type: str = DEFAULT_CONFIG["training_type"],
+              mode: str = DEFAULT_CONFIG["mode"],
+              num_classes: int = DEFAULT_CONFIG["num_classes"],
+              image_size: int = DEFAULT_CONFIG["image_size"],
+              device: str = DEFAULT_CONFIG["device"],
+              gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
+              target_size: Optional[int] = DEFAULT_CONFIG["target_size"],
               checkpoint_path: Optional[str] = None,
-              pretrained: bool = True,
-              pretrained_path: Optional[str] = None,
-              triage_mode: str = "both") -> ExpertWrapper:
+              pretrained: bool = DEFAULT_CONFIG["pretrained"],
+              pretrained_path: Optional[str] = DEFAULT_CONFIG["pretrained_path"],
+              triage_mode: str = DEFAULT_CONFIG["triage_mode"]) -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
     Supported model architectures: 'wrn', 'dino', 'cait'
@@ -253,7 +254,7 @@ def get_model(model_name: str,
     """
     model_name = model_name.lower()
     training_type = training_type.lower()
-    patches_per_side = image_size // 14  # default patch size 14
+    patches_per_side = image_size // DEFAULT_CONFIG["patch_size"]
 
     if model_name in ["wrn", "wideresnet"]:
         if training_type == "standard":

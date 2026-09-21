@@ -13,6 +13,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from configs.default_config import DEFAULT_CONFIG
+
 
 def _attn_forward_wrapper(attn_obj):
     def forward_impl(x, attn_mask=None):
@@ -35,9 +37,9 @@ class DINOFeatureExtractor(nn.Module):
                  hf_path: str = "vit_small_patch14_dinov2.lvd142m",
                  feature_layer_indices: list = None,
                  reg_layer_indices: list = None,
-                 image_size: int = 224,
-                 pretrained: bool = True,
-                 device: str = "cpu"):
+                 image_size: int = DEFAULT_CONFIG["image_size"],
+                 pretrained: bool = DEFAULT_CONFIG["pretrained"],
+                 device: str = DEFAULT_CONFIG["device"]):
         super().__init__()
         self.feature_layer_indices = feature_layer_indices or [12]
         self.reg_layer_indices = reg_layer_indices or [6, 9, 12]
@@ -137,13 +139,13 @@ class DINOPatchGuard(nn.Module):
     """
     def __init__(self,
                  hf_path: str = 'vit_small_patch14_dinov2.lvd142m',
-                 image_size: int = 224,
+                 image_size: int = DEFAULT_CONFIG["image_size"],
                  hidden_dim: int = 2048,
                  dsc_layers: int = 1,
                  dsc_heads: int = 4,
-                 mode: str = "both",
-                 pretrained: bool = True,
-                 device: str = "cpu"):
+                 mode: str = DEFAULT_CONFIG["mode"],
+                 pretrained: bool = DEFAULT_CONFIG["pretrained"],
+                 device: str = DEFAULT_CONFIG["device"]):
         super().__init__()
         self.mode = mode
         self.device = device
@@ -197,10 +199,10 @@ class DINOPatchGuard(nn.Module):
             return logits, patch_scores
 
 
-def build_dino_model(image_size: int = 224,
-                     mode: str = "both",
-                     pretrained: bool = True,
-                     device: str = "cpu") -> DINOPatchGuard:
+def build_dino_model(image_size: int = DEFAULT_CONFIG["image_size"],
+                     mode: str = DEFAULT_CONFIG["mode"],
+                     pretrained: bool = DEFAULT_CONFIG["pretrained"],
+                     device: str = DEFAULT_CONFIG["device"]) -> DINOPatchGuard:
     """Builds and returns the DINOv2 baseline model."""
     model = DINOPatchGuard(
         image_size=image_size,

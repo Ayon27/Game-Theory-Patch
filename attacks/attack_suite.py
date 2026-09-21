@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from typing import List, Optional, Union
 
+from configs.default_config import DEFAULT_CONFIG
 from .attack_utils import project_linf, project_l2, project_l1
 
 
@@ -36,7 +37,7 @@ def compute_attack_loss(model: torch.nn.Module,
                         images: torch.Tensor,
                         labels: Optional[torch.Tensor] = None,
                         masks: Optional[torch.Tensor] = None,
-                        mode: str = "both") -> torch.Tensor:
+                        mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
     """
     Computes the scalar attack loss to maximize for adversarial perturbation generation.
     Handles 'image', 'patch', and 'both' modes.
@@ -75,10 +76,10 @@ def generate_pgd_adversarial(model: torch.nn.Module,
                              images: torch.Tensor,
                              labels: Optional[torch.Tensor] = None,
                              masks: Optional[torch.Tensor] = None,
-                             epsilon: float = 8.0 / 255.0,
-                             steps: int = 20,
+                             epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                             steps: int = DEFAULT_CONFIG["step_test"],
                              step_size: Optional[float] = None,
-                             mode: str = "both",
+                             mode: str = DEFAULT_CONFIG["mode"],
                              norm: str = "linf",
                              random_start: bool = True) -> torch.Tensor:
     """
@@ -108,9 +109,10 @@ def generate_pgd_adversarial(model: torch.nn.Module,
         if norm == "linf":
             x_next = x_adv + step_size * grad.sign()
             x_adv = project_linf(x_next, x_orig, epsilon).detach()
-        elif norm == "l2":
-            norm_grad = torch.norm(grad.view(grad.size(0), -1), p=2, dim=1).view(-1, 1, 1, 1) + 1e-12
-            x_next = x_adv + step_size * (grad / norm_grad)
+        else:
+            # L2 project
+            grad_norm = torch.norm(grad.view(grad.size(0), -1), p=2, dim=1).view(-1, 1, 1, 1) + 1e-12
+            x_next = x_adv + step_size * (grad / grad_norm)
             x_adv = project_l2(x_next, x_orig, epsilon).detach()
 
     if was_training:
@@ -123,10 +125,10 @@ def generate_mim_adversarial(model: torch.nn.Module,
                              images: torch.Tensor,
                              labels: Optional[torch.Tensor] = None,
                              masks: Optional[torch.Tensor] = None,
-                             epsilon: float = 8.0 / 255.0,
-                             steps: int = 20,
+                             epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                             steps: int = DEFAULT_CONFIG["step_test"],
                              decay: float = 0.5,
-                             mode: str = "both") -> torch.Tensor:
+                             mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
     """
     Momentum Iterative Method (MIM) attack with velocity vector accumulation.
     """
@@ -160,11 +162,11 @@ def generate_apgd_adversarial(model: torch.nn.Module,
                               images: torch.Tensor,
                               labels: Optional[torch.Tensor] = None,
                               masks: Optional[torch.Tensor] = None,
-                              epsilon: float = 8.0 / 255.0,
-                              n_iter: int = 40,
-                              n_restarts: int = 1,
+                              epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                              n_iter: int = DEFAULT_CONFIG["apgd_n_iter"],
+                              n_restarts: int = DEFAULT_CONFIG["apgd_restarts"],
                               norm: str = "linf",
-                              mode: str = "both",
+                              mode: str = DEFAULT_CONFIG["mode"],
                               rho: float = 0.75,
                               alpha: float = 0.75) -> torch.Tensor:
     """
@@ -271,10 +273,10 @@ def generate_ae_saga_adversarial(models: List[torch.nn.Module],
                                  images: torch.Tensor,
                                  labels: Optional[torch.Tensor] = None,
                                  masks: Optional[torch.Tensor] = None,
-                                 epsilon: float = 8.0 / 255.0,
-                                 steps: int = 20,
+                                 epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                                 steps: int = DEFAULT_CONFIG["step_test"],
                                  decay: float = 0.5,
-                                 mode: str = "both") -> torch.Tensor:
+                                 mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
     """
     Adversarial Ensemble Self-Attention Gradient Attack (AE-SAGA)
     Jointly optimizes perturbations to defeat a mixed pool of defense experts.

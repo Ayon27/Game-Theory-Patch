@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from configs.default_config import add_common_cli_arguments, parse_and_merge_config
+from configs.default_config import add_common_cli_arguments, parse_and_merge_config, DEFAULT_CONFIG
 from training.train_adversarial import run_adversarial_training
 from utils import resolve_target_classes, cleanup_gpu, print_banner, print_class_header
 
@@ -31,12 +31,12 @@ def main():
     config = parse_and_merge_config(args)
 
     target_classes = resolve_target_classes(config, args.classes)
-    dataset = config.get("dataset", "visa").lower()
+    dataset = config.get("dataset", DEFAULT_CONFIG["dataset"]).lower()
 
     print_banner("BATCH ADVERSARIAL TRAINING PLAN", {
-        "Dataset": f"{dataset.upper()} | Model: {config.get('model_name', 'wrn').upper()}",
+        "Dataset": f"{dataset.upper()} | Model: {config.get('model_name', DEFAULT_CONFIG['model_name']).upper()}",
         f"Total Classes ({len(target_classes)})": target_classes,
-        "Params": f"Epochs: {config.get('epochs', 300)} | Batch Size: {config.get('batch_size', 16)} | Eps: {config.get('epsilon', 8/255)*255:.1f}/255",
+        "Params": f"Epochs: {config.get('epochs', DEFAULT_CONFIG['epochs'])} | Batch Size: {config.get('train_batch_size', DEFAULT_CONFIG['train_batch_size'])} | Eps: {config.get('epsilon_train', DEFAULT_CONFIG['epsilon_train'])*255:.1f}/255",
     })
 
     completed, failed = [], []

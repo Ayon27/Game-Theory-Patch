@@ -16,6 +16,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from configs.default_config import DEFAULT_CONFIG
+
 
 class _Block(nn.Module):
     def __init__(self, in_planes: int, out_planes: int, stride: int, activation_fn=nn.SiLU):
@@ -82,14 +84,14 @@ class WideResNet(nn.Module):
 
     def __init__(
         self,
-        num_classes: int = 2,
+        num_classes: int = DEFAULT_CONFIG["num_classes"],
         depth: int = 28,
         width: int = 10,
         activation_fn=nn.SiLU,
         num_input_channels: int = 3,
-        patches_per_side: int = 16,
-        mode: str = "both",
-        gradient_checkpointing: bool = True,
+        patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
+        mode: str = DEFAULT_CONFIG["mode"],
+        gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
     ):
         super().__init__()
         self.mode = mode
@@ -179,11 +181,11 @@ class PretrainedWideResNet(nn.Module):
     5. Fully differentiable forward pass for PGD / TRADES adversarial attacks.
     """
     def __init__(self,
-                 num_classes: int = 2,
-                 patches_per_side: int = 16,
-                 mode: str = "both",
-                 pretrained: bool = True,
-                 gradient_checkpointing: bool = False):
+                 num_classes: int = DEFAULT_CONFIG["num_classes"],
+                 patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
+                 mode: str = DEFAULT_CONFIG["mode"],
+                 pretrained: bool = DEFAULT_CONFIG["pretrained"],
+                 gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"]):
         super().__init__()
         self.num_classes = num_classes
         self.patches_per_side = patches_per_side
@@ -283,15 +285,15 @@ def _load_checkpoint_if_provided(model: nn.Module, pretrained_path: str = None):
 
 
 def build_wrn_model(
-    num_classes: int = 2,
+    num_classes: int = DEFAULT_CONFIG["num_classes"],
     depth: int = 28,
     width: int = 10,
-    patches_per_side: int = 16,
-    mode: str = "both",
-    gradient_checkpointing: bool = False,
-    device: str = "cpu",
-    pretrained: bool = True,
-    pretrained_path: str = None,
+    patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
+    mode: str = DEFAULT_CONFIG["mode"],
+    gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
+    device: str = DEFAULT_CONFIG["device"],
+    pretrained: bool = DEFAULT_CONFIG["pretrained"],
+    pretrained_path: str = DEFAULT_CONFIG["pretrained_path"],
 ) -> nn.Module:
     """
     Builds and returns the WideResNet model.
@@ -321,15 +323,15 @@ def build_wrn_model(
 
 
 def build_ramp_model(
-    num_classes: int = 2,
+    num_classes: int = DEFAULT_CONFIG["num_classes"],
     depth: int = 28,
     width: int = 10,
-    patches_per_side: int = 16,
-    mode: str = "both",
-    gradient_checkpointing: bool = False,
-    device: str = "cpu",
-    pretrained: bool = True,
-    pretrained_path: str = None,
+    patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
+    mode: str = DEFAULT_CONFIG["mode"],
+    gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
+    device: str = DEFAULT_CONFIG["device"],
+    pretrained: bool = DEFAULT_CONFIG["pretrained"],
+    pretrained_path: str = DEFAULT_CONFIG["pretrained_path"],
 ) -> nn.Module:
     """
     Builds and returns the RAMP WideResNet model.
@@ -356,4 +358,5 @@ def build_ramp_model(
             _load_checkpoint_if_provided(model, pretrained_path)
 
     return model.to(device)
+
 

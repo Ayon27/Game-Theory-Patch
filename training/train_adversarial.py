@@ -55,20 +55,20 @@ def train_epoch_trades(model,
                        anomaly_generator,
                        train_loader,
                        optimizer,
-                       device,
+                       device: str = DEFAULT_CONFIG["device"],
                        wa_helper: WeightAveraging = None,
                        global_step: int = 0,
-                       epsilon_train: float = 8.0 / 255.0,
-                       step_train: int = 10,
-                       beta: float = 1.0,
-                       label_smoothing: float = 0.0,
-                       pos_weight: float = 25.0,
-                       clip_grad: float = 1.0,
-                       mode: str = "both",
-                       patch_size: int = 14,
-                       adv_train: bool = True,
+                       epsilon_train: float = DEFAULT_CONFIG["epsilon_train"],
+                       step_train: int = DEFAULT_CONFIG["step_train"],
+                       beta: float = DEFAULT_CONFIG["beta"],
+                       label_smoothing: float = DEFAULT_CONFIG["ls"],
+                       pos_weight: float = DEFAULT_CONFIG["pos_weight"],
+                       clip_grad: float = DEFAULT_CONFIG["clip_grad"],
+                       mode: str = DEFAULT_CONFIG["mode"],
+                       patch_size: int = DEFAULT_CONFIG["patch_size"],
+                       adv_train: bool = DEFAULT_CONFIG["adv_train"],
                        scaler=None,
-                       use_amp: bool = False,
+                       use_amp: bool = DEFAULT_CONFIG["use_amp"],
                        amp_dtype=torch.bfloat16):
     """
     Runs one training epoch using the DM-Improves-AT TRADES + Weight Averaging recipe.
@@ -167,15 +167,15 @@ def train_epoch_pgd_at(model,
                        train_loader,
                        optimizer,
                        criterion,
-                       device,
-                       epsilon_train: float = 8.0 / 255.0,
-                       step_train: int = 10,
-                       adv_train: bool = True,
-                       clip_grad: float = 1.0,
-                       mode: str = "both",
-                       patch_size: int = 14,
+                       device: str = DEFAULT_CONFIG["device"],
+                       epsilon_train: float = DEFAULT_CONFIG["epsilon_train"],
+                       step_train: int = DEFAULT_CONFIG["step_train"],
+                       adv_train: bool = DEFAULT_CONFIG["adv_train"],
+                       clip_grad: float = DEFAULT_CONFIG["clip_grad"],
+                       mode: str = DEFAULT_CONFIG["mode"],
+                       patch_size: int = DEFAULT_CONFIG["patch_size"],
                        scaler=None,
-                       use_amp: bool = False,
+                       use_amp: bool = DEFAULT_CONFIG["use_amp"],
                        amp_dtype=torch.bfloat16):
     """
     Runs one training epoch using standard PGD min-max adversarial training.
@@ -269,33 +269,34 @@ def run_adversarial_training(config: dict):
     Executes adversarial training for custom models on VisA and MVTec.
     Supports both DM-Improves-AT (TRADES + WA) and standard PGD-AT.
     """
-    set_seed(config.get("seed", 42))
-    device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+    set_seed(config.get("seed", DEFAULT_CONFIG["seed"]))
+    device = config.get("device", DEFAULT_CONFIG["device"])
     if torch.cuda.is_available() and "cuda" in str(device):
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    dataset_name = config.get("dataset", "visa").lower()
-    class_name = config.get("class_name", "candle").lower()
-    model_name = config.get("model_name", "wrn").lower()
+    dataset_name = config.get("dataset", DEFAULT_CONFIG["dataset"]).lower()
+    class_name = config.get("class_name", DEFAULT_CONFIG["class_name"]).lower()
+    model_name = config.get("model_name", DEFAULT_CONFIG["model_name"]).lower()
     training_type = config.get("training_type", DEFAULT_CONFIG["training_type"]).lower()
-    mode = config.get("mode", "both")
-    image_size = config.get("image_size", 224)
+    mode = config.get("mode", DEFAULT_CONFIG["mode"])
+    image_size = config.get("image_size", DEFAULT_CONFIG["image_size"])
     epochs = config.get("epochs", DEFAULT_CONFIG["epochs"])
-    batch_size = config.get("batch_size", config.get("train_batch_size", 16))
-    lr = config.get("lr", 0.001)
-    weight_decay = config.get("weight_decay", 5e-4)
-    training_mode = config.get("training_mode", "trades").lower()
-    beta = config.get("beta", 1.0)
-    tau = config.get("tau", 0.995)
-    label_smoothing = config.get("ls", 0.0)
-    pos_weight = config.get("pos_weight", 25.0)
-    optimizer_type = config.get("optimizer", "sgd").lower()
-    clip_grad = config.get("clip_grad", 1.0)
-    step_train = config.get("step_train", 10)
-    epsilon_train = config.get("epsilon_train", 8.0 / 255.0)
-    checkpoint_dir = config.get("checkpoint_dir", "./checkpoints")
-    patch_size = config.get("patch_size", 14)
+    train_batch_size = config.get("train_batch_size", DEFAULT_CONFIG["train_batch_size"])
+    test_batch_size = config.get("test_batch_size", DEFAULT_CONFIG["test_batch_size"])
+    lr = config.get("lr", DEFAULT_CONFIG["lr"])
+    weight_decay = config.get("weight_decay", DEFAULT_CONFIG["weight_decay"])
+    training_mode = config.get("training_mode", DEFAULT_CONFIG["training_mode"]).lower()
+    beta = config.get("beta", DEFAULT_CONFIG["beta"])
+    tau = config.get("tau", DEFAULT_CONFIG["tau"])
+    label_smoothing = config.get("ls", DEFAULT_CONFIG["ls"])
+    pos_weight = config.get("pos_weight", DEFAULT_CONFIG["pos_weight"])
+    optimizer_type = config.get("optimizer", DEFAULT_CONFIG["optimizer"]).lower()
+    clip_grad = config.get("clip_grad", DEFAULT_CONFIG["clip_grad"])
+    step_train = config.get("step_train", DEFAULT_CONFIG["step_train"])
+    epsilon_train = config.get("epsilon_train", DEFAULT_CONFIG["epsilon_train"])
+    checkpoint_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
+    patch_size = config.get("patch_size", DEFAULT_CONFIG["patch_size"])
 
     save_dir = os.path.join(checkpoint_dir, model_name)
     os.makedirs(save_dir, exist_ok=True)
@@ -305,7 +306,7 @@ def run_adversarial_training(config: dict):
     print("=" * 75)
     print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ON {dataset_name.upper()} ({class_name})")
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
-    print(f"Mode: {mode} | Batch Size: {batch_size} | Epochs: {epochs} | LR: {lr}")
+    print(f"Mode: {mode} | Train Batch: {train_batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
         print(f"TRADES Beta: {beta} | Pos Weight: {pos_weight} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
     print(f"PGD Steps: {step_train} | Epsilon: {epsilon_train * 255:.1f}/255 | Clip Grad: {clip_grad}")
@@ -318,10 +319,10 @@ def run_adversarial_training(config: dict):
         class_name=class_name,
         data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]),
         image_size=image_size,
-        train_batch_size=batch_size,
-        test_batch_size=batch_size,
+        train_batch_size=train_batch_size,
+        test_batch_size=test_batch_size,
         num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
-        seed=config.get("seed", 42),
+        seed=config.get("seed", DEFAULT_CONFIG["seed"]),
     )
 
     # 2. Build Model
@@ -335,7 +336,7 @@ def run_adversarial_training(config: dict):
         gradient_checkpointing=config.get("gradient_checkpointing", DEFAULT_CONFIG["gradient_checkpointing"]),
         target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
         pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-        pretrained_path=config.get("pretrained_path", None)
+        pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"])
     )
 
     # 3. Setup Optimizer with parameter grouping (0 decay on BN)
@@ -349,8 +350,8 @@ def run_adversarial_training(config: dict):
     anomaly_generator = AnomalyGenerator(dataset_name=dataset_name, class_name=class_name)
 
     # 4. Setup AMP & Scaler (Native Mixed Precision)
-    use_amp = config.get("use_amp", True) and ("cuda" in str(device))
-    amp_dtype_str = config.get("amp_dtype", "bfloat16")
+    use_amp = config.get("use_amp", DEFAULT_CONFIG["use_amp"]) and ("cuda" in str(device))
+    amp_dtype_str = config.get("amp_dtype", DEFAULT_CONFIG["amp_dtype"])
     if amp_dtype_str == "bfloat16" and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
         amp_dtype = torch.bfloat16
     else:
@@ -386,7 +387,7 @@ def run_adversarial_training(config: dict):
                 clip_grad=clip_grad,
                 mode=mode,
                 patch_size=patch_size,
-                adv_train=config.get("adv_train", True),
+                adv_train=config.get("adv_train", DEFAULT_CONFIG["adv_train"]),
                 scaler=scaler,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype
@@ -401,7 +402,7 @@ def run_adversarial_training(config: dict):
                 device=device,
                 epsilon_train=epsilon_train,
                 step_train=step_train,
-                adv_train=config.get("adv_train", True),
+                adv_train=config.get("adv_train", DEFAULT_CONFIG["adv_train"]),
                 clip_grad=clip_grad,
                 mode=mode,
                 patch_size=patch_size,
@@ -415,7 +416,7 @@ def run_adversarial_training(config: dict):
             print(f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {epoch_loss:.5f} - LR: {scheduler.get_last_lr()[0]:.6f}", flush=True)
 
         # Checkpoint saving
-        if epoch % config.get("save_checkpoint_interval", 20) == 0 or epoch == epochs:
+        if epoch % config.get("save_checkpoint_interval", DEFAULT_CONFIG["save_checkpoint_interval"]) == 0 or epoch == epochs:
             torch.save(expert_wrapper.model.state_dict(), save_path_last)
             print(f"Saved standard model checkpoint to {save_path_last}", flush=True)
             if wa_helper is not None:
@@ -428,7 +429,7 @@ def run_adversarial_training(config: dict):
     res_path = save_path_wa if wa_helper is not None else save_path_last
 
     # Automated Clean Evaluation Post-Training
-    if config.get("eval_clean", True):
+    if config.get("eval_clean", DEFAULT_CONFIG["eval_clean"]):
         print("\n" + "-" * 75)
         print(f"RUNNING AUTOMATED CLEAN EVALUATION ON TEST SET ({class_name.upper()})")
         print("-" * 75)

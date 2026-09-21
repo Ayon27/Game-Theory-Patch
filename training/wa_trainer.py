@@ -10,12 +10,14 @@ import torch
 import torch.nn as nn
 from typing import List, Dict, Optional
 
+from configs.default_config import DEFAULT_CONFIG
+
 
 class WeightAveraging:
     """
     Maintains an exponential moving average (EMA) shadow model.
     """
-    def __init__(self, model: nn.Module, tau: float = 0.995, warmup_steps: int = 100):
+    def __init__(self, model: nn.Module, tau: float = DEFAULT_CONFIG["tau"], warmup_steps: int = 100):
         self.source_model = model
         self.tau = tau
         self.warmup_steps = warmup_steps
@@ -40,7 +42,7 @@ class WeightAveraging:
             p_wa.data.mul_(decay).add_(p_model.data, alpha=1.0 - decay)
 
     @torch.no_grad()
-    def update_bn(self, loader, device: str = "cpu", max_batches: int = 200):
+    def update_bn(self, loader, device: str = DEFAULT_CONFIG["device"], max_batches: int = 200):
         """
         Calibrates BatchNorm running mean and variance of the WA model
         by passing training samples through in train mode without gradients.
@@ -76,7 +78,7 @@ class WeightAveraging:
         return self.wa_model
 
 
-def get_parameter_groups(model: nn.Module, weight_decay: float = 5e-4) -> List[Dict]:
+def get_parameter_groups(model: nn.Module, weight_decay: float = DEFAULT_CONFIG["weight_decay"]) -> List[Dict]:
     """
     Separates weights (conv, linear) from normalization layers and biases.
     Applies weight decay exclusively to weights, with 0.0 weight decay on BatchNorm.

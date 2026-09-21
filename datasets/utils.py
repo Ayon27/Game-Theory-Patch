@@ -13,11 +13,12 @@ from torchvision import transforms
 from scipy.ndimage import gaussian_filter
 from sklearn.metrics import roc_auc_score
 
+from configs.default_config import DEFAULT_CONFIG
 from .mvtec import MVTecDataset
 from .visa import VisADataset
 
 
-def patchify(x: torch.Tensor, patch_size: int = 14) -> torch.Tensor:
+def patchify(x: torch.Tensor, patch_size: int = DEFAULT_CONFIG["patch_size"]) -> torch.Tensor:
     """
     Slices an image or mask tensor into a grid of non-overlapping patches.
     Args:
@@ -50,13 +51,13 @@ def label_patch(patchified_masks: torch.Tensor) -> torch.Tensor:
 
 def get_dataloader(dataset_name: str,
                    class_name: str,
-                   data_dir: str = "data",
-                   image_size: int = 224,
-                   train_batch_size: int = 16,
-                   test_batch_size: int = 16,
-                   num_workers: int = 8,
-                   seed: int = 42,
-                   max_samples: int = -1,
+                   data_dir: str = DEFAULT_CONFIG["data_dir"],
+                   image_size: int = DEFAULT_CONFIG["image_size"],
+                   train_batch_size: int = DEFAULT_CONFIG["train_batch_size"],
+                   test_batch_size: int = DEFAULT_CONFIG["test_batch_size"],
+                   num_workers: int = DEFAULT_CONFIG["num_workers"],
+                   seed: int = DEFAULT_CONFIG["seed"],
+                   max_samples: int = DEFAULT_CONFIG["samples"],
                    **kwargs):
     """
     Constructs PyTorch DataLoaders for train and test splits of VisA or MVTec.
@@ -114,10 +115,10 @@ def get_dataloader(dataset_name: str,
 def get_auc(test_scores: list,
             test_labels: list,
             test_masks: list,
-            patches_per_side: int = 16,
+            patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
             sigma: int = 4,
             radius: int = 5,
-            top_k: int = 3):
+            top_k: int = DEFAULT_CONFIG["top_k_patch"]):
     """
     Calculates Image-level AUROC and Pixel-level AUROC from patch anomaly scores.
     Args:

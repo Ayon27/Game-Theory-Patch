@@ -110,12 +110,12 @@ def format_markdown_report(results: Dict[str, Any], dataset: str, model_name: st
 
 def run_evaluation(args):
     config = parse_and_merge_config(args)
-    dataset_name = config.get("dataset", "visa").lower()
-    model_name = config.get("model_name", "wrn").lower()
+    dataset_name = config.get("dataset", DEFAULT_CONFIG["dataset"]).lower()
+    model_name = config.get("model_name", DEFAULT_CONFIG["model_name"]).lower()
     training_type = config.get("training_type", DEFAULT_CONFIG["training_type"]).lower()
-    image_size = config.get("image_size", 224)
-    batch_size = config.get("batch_size", DEFAULT_CONFIG["test_batch_size"])
-    device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+    image_size = config.get("image_size", DEFAULT_CONFIG["image_size"])
+    test_batch_size = config.get("test_batch_size", DEFAULT_CONFIG["test_batch_size"])
+    device = config.get("device", DEFAULT_CONFIG["device"])
     checkpoint_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
     checkpoint_type = getattr(args, "checkpoint_type", "both").lower()
     top_k = config.get("top_k_patch", DEFAULT_CONFIG["top_k_patch"])
@@ -128,7 +128,7 @@ def run_evaluation(args):
     logger.info("CLEAN MODEL EVALUATION BENCHMARK")
     logger.info(f"Dataset: {dataset_name.upper()} | Model: {model_name.upper()} ({training_type.upper()}) | Device: {device}")
     logger.info(f"Target Classes ({len(target_classes)}): {target_classes}")
-    logger.info(f"Checkpoint Type: {checkpoint_type.upper()} | Batch Size: {batch_size} | Top-K: {top_k}")
+    logger.info(f"Checkpoint Type: {checkpoint_type.upper()} | Batch Size: {test_batch_size} | Top-K: {top_k}")
     logger.info("=" * 78)
 
     save_dir = os.path.join(checkpoint_dir, training_type, model_name)
@@ -150,8 +150,8 @@ def run_evaluation(args):
             _, test_loader = get_dataloader(
                 dataset_name=dataset_name, class_name=cls,
                 data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]), image_size=image_size,
-                test_batch_size=batch_size, num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
-                seed=config.get("seed", 42), max_samples=config.get("samples", -1)
+                test_batch_size=test_batch_size, num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
+                seed=config.get("seed", DEFAULT_CONFIG["seed"]), max_samples=config.get("samples", DEFAULT_CONFIG["samples"])
             )
             logger.info(f"  Test samples loaded: {len(test_loader.dataset)}")
         except Exception as e:
@@ -171,12 +171,14 @@ def run_evaluation(args):
             try:
                 model = get_model(
                     model_name=model_name, training_type=training_type,
-                    mode="both", num_classes=2, image_size=image_size,
+                    mode=config.get("mode", DEFAULT_CONFIG["mode"]),
+                    num_classes=config.get("num_classes", DEFAULT_CONFIG["num_classes"]),
+                    image_size=image_size,
                     device=device, checkpoint_path=ckpt_path,
-                    target_size=config.get("target_size", None),
+                    target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-                    pretrained_path=config.get("pretrained_path", None),
-                    triage_mode=config.get("triage_mode", "both")
+                    pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
+                    triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
                 )
 
                 t0 = time.time()

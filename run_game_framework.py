@@ -30,31 +30,26 @@ def main():
         description="Run Game-Theoretic Minimax Ensembling & Adversarial Evaluation"
     )
     parser = add_common_cli_arguments(parser)
-    parser.add_argument("--defense_pool", type=str, nargs="+", default=["wrn", "dino"],
-                        help="List of defense models in candidate pool.")
-    parser.add_argument("--aggregation", type=str, default="softmax_avg",
-                        choices=["softmax_avg", "majority_vote"],
-                        help="Ensemble aggregation strategy.")
-    parser.add_argument("--game_n", type=int, default=2,
-                        help="Maximum defense ensemble subset size.")
-
     args = parser.parse_args()
     config = parse_and_merge_config(args)
 
-    device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
-    dataset_name = config.get("dataset", "visa").lower()
-    image_size = config.get("image_size", 224)
-    mode = config.get("mode", "both")
-    batch_size = config.get("batch_size", 16)
-    samples = config.get("samples", -1)
-    epsilon = config.get("epsilon_test", 8.0 / 255.0)
-    steps = config.get("steps", 20)
+    device = config.get("device", DEFAULT_CONFIG["device"])
+    dataset_name = config.get("dataset", DEFAULT_CONFIG["dataset"]).lower()
+    image_size = config.get("image_size", DEFAULT_CONFIG["image_size"])
+    mode = config.get("mode", DEFAULT_CONFIG["mode"])
+    test_batch_size = config.get("test_batch_size", DEFAULT_CONFIG["test_batch_size"])
+    samples = config.get("samples", DEFAULT_CONFIG["samples"])
+    epsilon_test = config.get("epsilon_test", DEFAULT_CONFIG["epsilon_test"])
+    step_test = config.get("step_test", DEFAULT_CONFIG["step_test"])
+    game_n = config.get("game_n", DEFAULT_CONFIG["game_n"])
+    aggregation = config.get("aggregation", DEFAULT_CONFIG["aggregation"])
+    defense_pool = config.get("defense_pool", DEFAULT_CONFIG["defense_pool"])
     target_classes = resolve_target_classes(config, args.classes)
 
     print_banner("GAME-THEORETIC BATCH EVALUATION PLAN", {
         "Dataset": f"{dataset_name.upper()} | Target Classes ({len(target_classes)}): {target_classes}",
-        "Defense Pool": f"{args.defense_pool} | Epsilon: {epsilon * 255:.1f}/255 | Steps: {steps}",
-        "Aggregation": f"{args.aggregation} | Max Ensemble Size: {args.game_n}",
+        "Defense Pool": f"{defense_pool} | Epsilon: {epsilon_test * 255:.1f}/255 | Steps: {step_test}",
+        "Aggregation": f"{aggregation} | Max Ensemble Size: {game_n}",
     })
 
     results_by_class = {}
@@ -66,15 +61,15 @@ def main():
             _, test_loader = get_dataloader(
                 dataset_name=dataset_name, class_name=cls,
                 data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]), image_size=image_size,
-                train_batch_size=batch_size, test_batch_size=batch_size,
+                train_batch_size=test_batch_size, test_batch_size=test_batch_size,
                 num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
-                seed=config.get("seed", 42), max_samples=samples
+                seed=config.get("seed", DEFAULT_CONFIG["seed"]), max_samples=samples
             )
 
             defense_experts = {}
             ckpt_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
             training_type = config.get("training_type", DEFAULT_CONFIG["training_type"])
-            for name in args.defense_pool:
+            for name in defense_pool:
                 # Check for trained checkpoint across direct, typed, and legacy directories
                 possible_paths = [
                     os.path.join(ckpt_dir, name, f"{dataset_name}_{cls}_wa.pth"),
@@ -96,14 +91,14 @@ def main():
                     target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
                     checkpoint_path=ckpt_path,
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-                    pretrained_path=config.get("pretrained_path", None)
+                    pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"])
                 )
                 defense_experts[exp.model_name] = exp
 
             solution = run_game_theoretic_evaluation(
                 defense_experts=defense_experts, test_loader=test_loader,
-                epsilon=epsilon, steps=steps, game_n=args.game_n,
-                mode=mode, aggregation=args.aggregation, device=device
+                epsilon=epsilon_test, steps=step_test, game_n=game_n,
+                mode=mode, aggregation=aggregation, device=device
             )
             results_by_class[cls] = solution
 

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from typing import Dict, List, Tuple
 
-
+from configs.default_config import DEFAULT_CONFIG
 from .aggregator import EnsembleExpert
 from .solver import solve_minimax_game
 from attacks.attack_suite import (
@@ -26,11 +26,11 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                                   data_loader,
                                   attack_name: str,
                                   attack_models: List[torch.nn.Module],
-                                  epsilon: float = 8.0 / 255.0,
-                                  steps: int = 20,
-                                  mode: str = "both",
-                                  device: str = "cpu",
-                                  top_k: int = 3) -> Dict[str, float]:
+                                  epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                                  steps: int = DEFAULT_CONFIG["step_test"],
+                                  mode: str = DEFAULT_CONFIG["mode"],
+                                  device: str = DEFAULT_CONFIG["device"],
+                                  top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> Dict[str, float]:
     """
     Evaluates a specific defense model against a specific attack vector across a DataLoader.
     """
@@ -149,12 +149,12 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
 
 def run_game_theoretic_evaluation(defense_experts: Dict[str, torch.nn.Module],
                                   test_loader,
-                                  epsilon: float = 8.0 / 255.0,
-                                  steps: int = 20,
-                                  game_n: int = 2,
-                                  mode: str = "both",
-                                  aggregation: str = "softmax_avg",
-                                  device: str = "cpu") -> Dict:
+                                  epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                                  steps: int = DEFAULT_CONFIG["step_test"],
+                                  game_n: int = DEFAULT_CONFIG["game_n"],
+                                  mode: str = DEFAULT_CONFIG["mode"],
+                                  aggregation: str = DEFAULT_CONFIG["aggregation"],
+                                  device: str = DEFAULT_CONFIG["device"]) -> Dict:
     """
     Evaluates all defense models and their combinations against all attack vectors,
     builds the payoff matrix, and solves for the minimax equilibrium.

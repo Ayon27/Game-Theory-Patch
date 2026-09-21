@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from configs.default_config import DEFAULT_CONFIG
 from attacks.attack_utils import project_linf as _project_linf
 from attacks.attack_suite import PatchAttackLoss
 
@@ -50,7 +51,7 @@ class PatchAnomalyLoss(nn.Module):
     Normal patches have target 0.0, anomalous patches have target 1.0.
     pos_weight balances rare anomaly patches (~2-5%) against normal patches (~95-98%).
     """
-    def __init__(self, pos_weight: float = 25.0):
+    def __init__(self, pos_weight: float = DEFAULT_CONFIG["pos_weight"]):
         super().__init__()
         self.pos_weight = float(pos_weight)
 
@@ -91,13 +92,13 @@ def trades_loss(model: nn.Module,
                 x_natural: torch.Tensor,
                 y: Optional[torch.Tensor] = None,
                 masks: Optional[torch.Tensor] = None,
-                step_size: float = 2.0 / 255.0,
-                epsilon: float = 8.0 / 255.0,
-                perturb_steps: int = 10,
-                beta: float = 1.0,
-                label_smoothing: float = 0.0,
-                pos_weight: float = 25.0,
-                mode: str = "both") -> Tuple[torch.Tensor, dict]:
+                step_size: float = DEFAULT_CONFIG["step_size"],
+                epsilon: float = DEFAULT_CONFIG["epsilon_train"],
+                perturb_steps: int = DEFAULT_CONFIG["step_train"],
+                beta: float = DEFAULT_CONFIG["beta"],
+                label_smoothing: float = DEFAULT_CONFIG["ls"],
+                pos_weight: float = DEFAULT_CONFIG["pos_weight"],
+                mode: str = DEFAULT_CONFIG["mode"]) -> Tuple[torch.Tensor, dict]:
     """
     TRADES Training Loss formulation adapted from DM-Improves-AT (Wang et al., 2023).
     Minimizes:
@@ -111,7 +112,6 @@ def trades_loss(model: nn.Module,
     was_training = model.training
     model.train()
     track_bn_stats(model, False)
-
     x_orig = x_natural.clone().detach()
     delta = torch.empty_like(x_natural).uniform_(-epsilon, epsilon)
     x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
@@ -181,7 +181,12 @@ class UnifiedLoss(nn.Module):
     Unified loss handler that dispatches to image classification (CE),
     patch anomaly scoring (BCE), or both, maintaining strict consistency.
     """
-    def __init__(self, mode: str = "both", alpha_patch: float = 1.0, alpha_image: float = 1.0, label_smoothing: float = 0.0, pos_weight: float = 25.0):
+    def __init__(self,
+                 mode: str = DEFAULT_CONFIG["mode"],
+                 alpha_patch: float = 1.0,
+                 alpha_image: float = 1.0,
+                 label_smoothing: float = DEFAULT_CONFIG["ls"],
+                 pos_weight: float = DEFAULT_CONFIG["pos_weight"]):
         super().__init__()
         self.mode = mode
         self.alpha_patch = alpha_patch
