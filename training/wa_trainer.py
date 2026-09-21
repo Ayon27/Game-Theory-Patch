@@ -44,7 +44,12 @@ class WeightAveraging:
         """
         Calibrates BatchNorm running mean and variance of the WA model
         by passing training samples through in train mode without gradients.
+        Preserves pretrained population statistics if using a frozen pretrained backbone.
         """
+        base = getattr(self.wa_model, "model", self.wa_model)
+        if getattr(base, "pretrained", False) or getattr(self.wa_model, "pretrained", False):
+            return
+
         self.wa_model.train()
         # Reset running stats and set momentum to None for cumulative moving average
         momentums = {}

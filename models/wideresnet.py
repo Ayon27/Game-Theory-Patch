@@ -212,11 +212,14 @@ class PretrainedWideResNet(nn.Module):
         # Patch-level anomaly head (predicts 1 defect score per patch)
         self.patch_head = nn.Conv2d(feature_dim, 1, kernel_size=1, bias=True)
 
+        self.pretrained = pretrained
+
         # Freeze backbone parameters if pretrained to preserve ImageNet visual features
         if pretrained:
             for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]:
                 for param in m.parameters():
                     param.requires_grad = False
+                m.eval()
 
         self._init_heads()
 
@@ -225,6 +228,12 @@ class PretrainedWideResNet(nn.Module):
         nn.init.zeros_(self.logits.bias)
         nn.init.kaiming_normal_(self.patch_head.weight, mode='fan_out', nonlinearity='linear')
         nn.init.zeros_(self.patch_head.bias)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if getattr(self, "pretrained", False) and mode:
+            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]:
+                m.eval()
 
     def set_mode(self, mode: str):
         assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
