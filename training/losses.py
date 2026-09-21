@@ -120,11 +120,12 @@ def trades_loss(model: nn.Module,
     delta = torch.empty_like(x_natural).uniform_(-epsilon, epsilon)
     x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
 
-    # Precompute clean reference output (detached anchors)
+    # Precompute clean reference output (detached anchors) in FP32 for precision
     with torch.no_grad():
-        clean_logits, clean_scores = _unpack_outputs(model(x_natural), mode)
-        p_clean_img = F.softmax(clean_logits, dim=-1) if clean_logits is not None else None
-        p_clean_patch = torch.sigmoid(clean_scores) if clean_scores is not None else None
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            clean_logits, clean_scores = _unpack_outputs(model(x_natural.float()), mode)
+        p_clean_img = F.softmax(clean_logits.float(), dim=-1) if clean_logits is not None else None
+        p_clean_patch = torch.sigmoid(clean_scores.float()) if clean_scores is not None else None
         if p_clean_patch is not None:
             # Precompute clean Bernoulli entropy: H(p) = -p*log(p) - (1-p)*log(1-p)
             p_c = torch.clamp(p_clean_patch, 1e-7, 1.0 - 1e-7)
@@ -136,16 +137,23 @@ def trades_loss(model: nn.Module,
     # ─── Inner Maximization (Multi-Task TRADES Attack) ───
     for _ in range(perturb_steps):
         x_adv.requires_grad_(True)
-        adv_logits, adv_scores = _unpack_outputs(model(x_adv), mode)
+        # Force FP32 for inner PGD loop to prevent BF16 gradient precision collapse
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            adv_logits, adv_scores = _unpack_outputs(model(x_adv.float()), mode)
 
-        loss_kl = 0.0
-        if adv_logits is not None and p_clean_img is not None:
-            loss_kl = loss_kl + criterion_kl(F.log_softmax(adv_logits, dim=-1), p_clean_img)
-        if adv_scores is not None and p_clean_patch is not None:
-            # Exact Bernoulli KL divergence: BCE(q, p) - H(p)
-            bce_adv = F.binary_cross_entropy_with_logits(adv_scores, p_clean_patch, reduction='none')
-            patch_kl = (bce_adv - h_clean_patch).mean()
-            loss_kl = loss_kl + patch_kl
+            loss_kl = torch.zeros(1, device=x_adv.device, dtype=torch.float32)
+            if adv_logits is not None and p_clean_img is not None:
+                loss_kl = loss_kl + criterion_kl(
+                    F.log_softmax(adv_logits.float(), dim=-1),
+                    p_clean_img.float()
+                )
+            if adv_scores is not None and p_clean_patch is not None:
+                # Exact Bernoulli KL divergence: BCE(q, p) - H(p), clamped >= 0
+                bce_adv = F.binary_cross_entropy_with_logits(
+                    adv_scores.float(), p_clean_patch.float(), reduction='none'
+                )
+                patch_kl = torch.clamp(bce_adv - h_clean_patch.float(), min=0.0).mean()
+                loss_kl = loss_kl + patch_kl
 
         grad = torch.autograd.grad(loss_kl, x_adv)[0]
         x_adv = x_adv.detach() + step_size * torch.sign(grad.detach())

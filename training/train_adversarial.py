@@ -7,6 +7,7 @@ Supports image-level binary classification and patch-level anomaly detection.
 """
 
 import os
+import math
 import time
 import torch
 import torch.nn as nn
@@ -117,6 +118,11 @@ def train_epoch_trades(model,
         norm_loss_val = float(loss_norm.item())
         del loss_norm, scaled_norm
 
+        if not math.isfinite(norm_loss_val):
+            optimizer.zero_grad()
+            print(f"[WARNING] NaN/Inf in normal TRADES loss, skipping batch", flush=True)
+            continue
+
         # 2. Pseudo-Anomalies TRADES
         aug_images, aug_masks = anomaly_generator(clean_images, foreground_masks)
         aug_images = aug_images.to(device)
@@ -147,6 +153,10 @@ def train_epoch_trades(model,
 
         anom_loss_val = float(loss_anom.item())
         del loss_anom, scaled_anom
+
+        if not math.isfinite(anom_loss_val):
+            print(f"[WARNING] NaN/Inf in anomaly TRADES loss, skipping batch", flush=True)
+            continue
 
         batch_loss = 0.5 * (norm_loss_val + anom_loss_val)
 
