@@ -28,7 +28,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from configs.default_config import add_common_cli_arguments, parse_and_merge_config
+from configs.default_config import add_common_cli_arguments, parse_and_merge_config, DEFAULT_CONFIG
 from datasets.utils import get_dataloader
 from models.model_wrapper import get_model
 from utils import resolve_target_classes, cleanup_gpu
@@ -112,17 +112,17 @@ def run_evaluation(args):
     config = parse_and_merge_config(args)
     dataset_name = config.get("dataset", "visa").lower()
     model_name = config.get("model_name", "wrn").lower()
-    training_type = config.get("training_type", "diffusion").lower()
+    training_type = config.get("training_type", DEFAULT_CONFIG["training_type"]).lower()
     image_size = config.get("image_size", 224)
-    batch_size = args.batch_size
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint_dir = config.get("checkpoint_dir", "./checkpoints")
-    checkpoint_type = args.checkpoint_type.lower()
-    top_k = config.get("top_k_patch", 3)
-    patches_per_side = image_size // config.get("patch_size", 14)
+    batch_size = config.get("batch_size", DEFAULT_CONFIG["test_batch_size"])
+    device = config.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
+    checkpoint_type = getattr(args, "checkpoint_type", "both").lower()
+    top_k = config.get("top_k_patch", DEFAULT_CONFIG["top_k_patch"])
+    patches_per_side = image_size // config.get("patch_size", DEFAULT_CONFIG["patch_size"])
 
-    logger = setup_logger(args.log_file)
-    target_classes = resolve_target_classes(config, args.classes)
+    logger = setup_logger(getattr(args, "log_file", None))
+    target_classes = resolve_target_classes(config, getattr(args, "classes", None))
 
     logger.info("=" * 78)
     logger.info("CLEAN MODEL EVALUATION BENCHMARK")
@@ -149,8 +149,8 @@ def run_evaluation(args):
         try:
             _, test_loader = get_dataloader(
                 dataset_name=dataset_name, class_name=cls,
-                data_dir=config.get("data_dir", "data"), image_size=image_size,
-                test_batch_size=batch_size, num_workers=min(4, os.cpu_count() or 2),
+                data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]), image_size=image_size,
+                test_batch_size=batch_size, num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
                 seed=config.get("seed", 42), max_samples=config.get("samples", -1)
             )
             logger.info(f"  Test samples loaded: {len(test_loader.dataset)}")
@@ -161,8 +161,12 @@ def run_evaluation(args):
         for ck in eval_checkpoints:
             ckpt_path = os.path.join(save_dir, f"{dataset_name}_{cls}_{ck}.pth")
             if not os.path.exists(ckpt_path):
-                logger.warning(f"  Checkpoint not found: {ckpt_path}. Skipping '{ck}'.")
-                continue
+                alt1 = os.path.join(checkpoint_dir, model_name, f"{dataset_name}_{cls}_{ck}.pth")
+                if os.path.exists(alt1):
+                    ckpt_path = alt1
+                else:
+                    logger.warning(f"  Checkpoint not found: {ckpt_path}. Skipping '{ck}'.")
+                    continue
 
             try:
                 model = get_model(
@@ -170,7 +174,8 @@ def run_evaluation(args):
                     mode="both", num_classes=2, image_size=image_size,
                     device=device, checkpoint_path=ckpt_path,
                     target_size=config.get("target_size", None),
-                    pretrained=config.get("pretrained", False),
+                    pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
+                    pretrained_path=config.get("pretrained_path", None),
                     triage_mode=config.get("triage_mode", "both")
                 )
 

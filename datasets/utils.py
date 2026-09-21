@@ -15,7 +15,6 @@ from sklearn.metrics import roc_auc_score
 
 from .mvtec import MVTecDataset
 from .visa import VisADataset
-from .semisup_loader import get_semisup_dataloader
 
 
 def patchify(x: torch.Tensor, patch_size: int = 14) -> torch.Tensor:
@@ -55,14 +54,12 @@ def get_dataloader(dataset_name: str,
                    image_size: int = 224,
                    train_batch_size: int = 16,
                    test_batch_size: int = 16,
-                   num_workers: int = 2,
+                   num_workers: int = 8,
                    seed: int = 42,
                    max_samples: int = -1,
-                   aux_data_filename: str = None,
-                   unsup_fraction: float = 0.7):
+                   **kwargs):
     """
     Constructs PyTorch DataLoaders for train and test splits of VisA or MVTec.
-    Supports semi-supervised auxiliary diffusion data stream when aux_data_filename is provided.
     """
     dataset_name = dataset_name.lower()
     if dataset_name == "mvtec":
@@ -93,25 +90,15 @@ def get_dataloader(dataset_name: str,
         indices = list(range(min(max_samples, len(test_set))))
         test_set = Subset(test_set, indices)
 
-    if aux_data_filename is not None and os.path.exists(aux_data_filename):
-        train_loader = get_semisup_dataloader(
-            base_dataset=train_set,
-            aux_data_filename=aux_data_filename,
-            batch_size=train_batch_size,
-            unsup_fraction=unsup_fraction,
-            num_workers=num_workers,
-            seed=seed
-        )
-    else:
-        train_loader = DataLoader(
-            train_set,
-            batch_size=train_batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            persistent_workers=(num_workers > 0),
-            prefetch_factor=2 if num_workers > 0 else None
-        )
+    train_loader = DataLoader(
+        train_set,
+        batch_size=train_batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=(num_workers > 0),
+        prefetch_factor=2 if num_workers > 0 else None
+    )
 
     test_loader = DataLoader(
         test_set,

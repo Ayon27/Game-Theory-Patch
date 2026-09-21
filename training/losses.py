@@ -122,6 +122,9 @@ def trades_loss(model: nn.Module,
         p_clean_img = F.softmax(clean_logits, dim=-1) if clean_logits is not None else None
         p_clean_patch = torch.sigmoid(clean_scores) if clean_scores is not None else None
 
+    if torch.cuda.is_available():
+        torch.clear_autocast_cache()
+
     # ─── Inner Maximization (TRADES Attack) ───
     for _ in range(perturb_steps):
         x_adv.requires_grad_(True)
@@ -141,9 +144,14 @@ def trades_loss(model: nn.Module,
     if not was_training:
         model.eval()
 
+    if torch.cuda.is_available():
+        torch.clear_autocast_cache()
+
     # ─── Outer Minimization (TRADES Objective) ───
     logits_clean, scores_clean = _unpack_outputs(model(x_natural), mode)
+    track_bn_stats(model, False)
     logits_adv, scores_adv = _unpack_outputs(model(x_adv), mode)
+    track_bn_stats(model, True)
 
     loss_clean = 0.0
     loss_robust = 0.0

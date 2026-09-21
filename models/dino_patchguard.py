@@ -172,6 +172,11 @@ class DINOPatchGuard(nn.Module):
         # Image classification linear head from top-k patch scores
         self.image_head = nn.Linear(3, 2)
 
+        # Freeze DINOv2 feature extractor backbone if pretrained to preserve foundation representations
+        if pretrained:
+            for param in self.feature_extractor.parameters():
+                param.requires_grad = False
+
     def set_mode(self, mode: str):
         assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
         self.mode = mode

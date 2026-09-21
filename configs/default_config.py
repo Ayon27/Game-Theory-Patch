@@ -45,7 +45,7 @@ DEFAULT_CONFIG = {
 
     # ─── Model & Task Formulation ───
     "model_name": "wrn",                   # Architecture: 'wrn', 'cait', 'dino'
-    "training_type": "diffusion",          # Adversarial training type: 'diffusion', 'ramp'
+    "training_type": "standard",           # Adversarial training type: 'standard', 'ramp'
     "mode": "both",                        # 'image' (2-class logits), 'patch' (patch scores), or 'both'
     "num_classes": 2,                      # Binary anomaly classification: 0=normal, 1=anomaly
     "patch_size": 14,                      # Patch size (14x14 -> 16x16 = 256 patches at 224x224)
@@ -74,18 +74,8 @@ DEFAULT_CONFIG = {
     "checkpoint_dir": str(CHECKPOINT_DIR), # Output path for saving trained models
     "eval_clean": True,                    # Automatically evaluate clean accuracy and AUROC post-training
     "pretrained": True,                   # Load pretrained weights (e.g. ImageNet for WRN or ViT for DINO)
+    "pretrained_path": None,               # Optional explicit path to custom pretrained checkpoint file
     "triage_mode": "both",                 # 'both', 'topk' (patch-pooled), or 'head' (linear classification head)
-
-    # ─── Diffusion Generative Process & Synthetic Data Pipeline (DM-Improves-AT) ───
-    "aux_data_dir": "data/diffusion_data", # Directory where auxiliary .npz files are saved
-    "aux_data_filename": None,             # Explicit path to .npz pool (auto-resolved if None)
-    "unsup_fraction": 0.0,                 # Ratio of aux diffusion samples per batch (0.0 = train on 100% real images)
-    "auto_generate_diffusion": True,       # Automatically train diffusion & generate .npz pool if missing
-    "force_diffusion_gen": False,          # Force regeneration of diffusion pool even if existing
-    "diffusion_epochs": 50,                # Epochs to train generative diffusion U-Net
-    "diffusion_lr": 1e-4,                  # Learning rate for diffusion U-Net
-    "ddim_steps": 25,                      # DDIM fast deterministic sampling steps
-    "aux_pool_size": 2000,                 # Number of synthetic samples to generate into .npz pool
 
     # ─── Adversarial Evaluation & Attacks ───
     "attack_type": "all",                  # 'all', 'pgd', 'apgd_linf', 'apgd_l2', 'apgd_l1', 'mim', 'ae_saga'
@@ -99,13 +89,14 @@ DEFAULT_CONFIG = {
     # ─── Game-Theoretic Framework (GaME) ───
     "game_n": 2,                           # Max defense subset ensemble size
     "aggregation": "softmax_avg",          # 'softmax_avg', 'majority_vote', or 'topk_patch_avg'
-    "defense_pool": ["diffusion", "dino"], # Models in defense candidate pool
+    "defense_pool": ["wrn", "dino"],       # Models in defense candidate pool
     "top_k_patch": 3,                      # Top-k patches averaged for patch-to-image score
 }
 
 
 def add_common_cli_arguments(parser):
     """Adds standardized CLI arguments to an argparse.ArgumentParser."""
+    import argparse
     D = DEFAULT_CONFIG
     # Data & Dataset
     parser.add_argument("--dataset", type=str, default=D["dataset"], choices=["visa", "mvtec"], help="Target dataset.")
@@ -116,20 +107,11 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--batch_size", type=int, default=D["train_batch_size"], help="Batch size.")
     parser.add_argument("--samples", type=int, default=D["samples"], help="Test samples (-1 for all).")
     parser.add_argument("--seed", type=int, default=D["seed"], help="Random seed.")
-
-    # Diffusion & Aux Data
-    parser.add_argument("--aux_data_filename", type=str, default=None, help="Path to pre-generated .npz file.")
-    parser.add_argument("--aux_data_dir", type=str, default=D["aux_data_dir"], help="Auxiliary data directory.")
-    parser.add_argument("--unsup_fraction", type=float, default=D["unsup_fraction"], help="Aux sample fraction (0.7).")
-    parser.add_argument("--no_auto_diffusion", action="store_false", dest="auto_generate_diffusion", default=True, help="Disable auto diffusion.")
-    parser.add_argument("--force_diffusion_gen", action="store_true", default=False, help="Force aux pool regeneration.")
-    parser.add_argument("--diffusion_epochs", type=int, default=D["diffusion_epochs"], help="Diffusion training epochs.")
-    parser.add_argument("--ddim_steps", type=int, default=D["ddim_steps"], help="DDIM sampling steps.")
-    parser.add_argument("--aux_pool_size", type=int, default=D["aux_pool_size"], help="Synthetic pool size.")
+    parser.add_argument("--num_workers", type=int, default=D["num_workers"], help="DataLoader worker processes.")
 
     # Model & Mode
     parser.add_argument("--model_name", type=str, default=D["model_name"], help="Model architecture ('wrn', 'dino').")
-    parser.add_argument("--training_type", type=str, default=D["training_type"], choices=["diffusion", "ramp"], help="Training type.")
+    parser.add_argument("--training_type", type=str, default=D["training_type"], choices=["standard", "ramp"], help="Training type.")
     parser.add_argument("--mode", type=str, default=D["mode"], choices=["image", "patch", "both"], help="Output mode.")
     parser.add_argument("--target_size", type=int, default=D["target_size"], help="Optional target downsample size (e.g. 32). Default: None (native image_size).")
     parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
@@ -149,11 +131,19 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--weight_decay", type=float, default=D["weight_decay"], help="Weight decay.")
     parser.add_argument("--checkpoint_dir", type=str, default=D["checkpoint_dir"], help="Checkpoint directory.")
     parser.add_argument("--save_checkpoint_interval", type=int, default=D.get("save_checkpoint_interval", 20), help="Checkpoint save interval.")
-    parser.add_argument("--gradient_checkpointing", action="store_true", default=D["gradient_checkpointing"], help="Enable gradient checkpointing.")
-    parser.add_argument("--eval_clean", action="store_true", default=D["eval_clean"], help="Run clean eval after training.")
+    
+    # Model Weights & Features
+    parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=D["pretrained"], help="Use pretrained backbone weights.")
+    parser.add_argument("--no_pretrained", action="store_false", dest="pretrained", help="Disable pretrained weights.")
+    parser.add_argument("--pretrained_path", type=str, default=None, help="Path to custom pretrained checkpoint file.")
+    
+    # Hardware & Optimization Flags
+    parser.add_argument("--gradient-checkpointing", "--gradient_checkpointing", action=argparse.BooleanOptionalAction, default=D["gradient_checkpointing"], help="Enable/disable gradient checkpointing.")
+    parser.add_argument("--no_gradient_checkpointing", action="store_false", dest="gradient_checkpointing", help="Disable gradient checkpointing.")
+    parser.add_argument("--adv-train", "--adv_train", action=argparse.BooleanOptionalAction, default=D["adv_train"], help="Enable/disable adversarial training.")
+    parser.add_argument("--eval-clean", "--eval_clean", action=argparse.BooleanOptionalAction, default=D["eval_clean"], help="Run clean eval after training.")
     parser.add_argument("--no_eval_clean", action="store_false", dest="eval_clean", help="Disable clean eval.")
     parser.add_argument("--pos_weight", type=float, default=D.get("pos_weight", 25.0), help="Positive class weight for patch BCE.")
-    parser.add_argument("--pretrained", action="store_true", default=D.get("pretrained", False), help="Use pretrained backbone weights.")
     parser.add_argument("--triage_mode", type=str, default=D.get("triage_mode", "both"), choices=["both", "topk", "head"], help="Triage evaluation mode.")
     parser.add_argument("--attack_type", type=str, default=D["attack_type"],
                         choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"], help="Attack type.")
@@ -166,6 +156,10 @@ def set_seed(seed: int = 42):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        try:
+            torch.set_float32_matmul_precision('high')
+        except Exception:
+            pass
 
 
 def parse_and_merge_config(cli_args):
@@ -181,7 +175,7 @@ def parse_and_merge_config(cli_args):
         config["epsilon_test"] = config["epsilon_int"] / 255.0
         config["epsilon_train"] = config["epsilon_int"] / 255.0
 
-    # Initialize seed globally
+    # Initialize seed globally and enable TF32 matmul precision
     set_seed(config.get("seed", 42))
 
     return config

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
-CLI Entrypoint: Adversarial Training on VisA and MVTec (Auto-Integrated Diffusion)
-===================================================================================
-Automatically ensures diffusion auxiliary pools exist (trains diffusion model and
-generates DDIM synthetic samples if missing) and executes TRADES + Weight Averaging.
+CLI Entrypoint: Adversarial Training on VisA and MVTec
+======================================================
+Executes multi-task TRADES adversarial training + Weight Averaging.
 
 Usage:
-    python run_adv_training.py --model_name diffusion --dataset visa --class_name all --epochs 100 --batch_size 16 --eps 8
-    python run_adv_training.py --model_name diffusion --dataset visa --classes candle capsules cashew --epochs 100
-    python run_adv_training.py --model_name diffusion --dataset visa --class_name candle --epochs 100
+    python run_adv_training.py --model_name wrn --dataset visa --class_name all --epochs 300 --batch_size 16 --eps 8
+    python run_adv_training.py --model_name dino --dataset visa --class_name candle --epochs 300
 """
 
 import argparse
@@ -26,7 +24,7 @@ from utils import resolve_target_classes, cleanup_gpu, print_banner, print_class
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run Adversarial Training for Custom Models (Diffusion / RAMP) on VisA and MVTec"
+        description="Run Adversarial Training (WRN / DINO) on VisA and MVTec"
     )
     parser = add_common_cli_arguments(parser)
     args = parser.parse_args()
@@ -36,9 +34,9 @@ def main():
     dataset = config.get("dataset", "visa").lower()
 
     print_banner("BATCH ADVERSARIAL TRAINING PLAN", {
-        "Dataset": f"{dataset.upper()} | Model: {config.get('model_name', 'wrn').upper()} | Training Type: {config.get('training_type', 'diffusion').upper()}",
+        "Dataset": f"{dataset.upper()} | Model: {config.get('model_name', 'wrn').upper()}",
         f"Total Classes ({len(target_classes)})": target_classes,
-        "Params": f"Epochs: {config.get('epochs', 100)} | Batch Size: {config.get('batch_size', 16)} | Eps: {config.get('epsilon', 8/255)*255:.1f}/255",
+        "Params": f"Epochs: {config.get('epochs', 300)} | Batch Size: {config.get('batch_size', 16)} | Eps: {config.get('epsilon', 8/255)*255:.1f}/255",
     })
 
     completed, failed = [], []

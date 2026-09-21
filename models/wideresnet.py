@@ -2,7 +2,7 @@
 WideResNet-28-10 Backbone for Adversarial Anomaly Detection
 ============================================================
 Unified architecture supporting both Swish (SiLU) and ReLU activations.
-Used as the backbone for both the Diffusion-trained and RAMP defense experts.
+Used as the backbone for WRN and RAMP defense experts.
 
 Supports:
 1. Image-level binary classification (2 logits: Normal vs Anomaly).
@@ -166,22 +166,148 @@ class WideResNet(nn.Module):
             return logits, patch_scores
 
 
-def build_diffusion_model(
+class PretrainedWideResNet(nn.Module):
+    """
+    ImageNet-Pretrained WideResNet-50-2 Backbone for Anomaly Detection.
+    Uses torchvision's official wide_resnet50_2 weights (Wide_ResNet50_2_Weights.DEFAULT).
+    
+    Provides:
+    1. Rich pretrained ImageNet visual representations.
+    2. Image-level binary classification logits (2 logits: normal vs anomaly).
+    3. Patch-level spatial anomaly scoring (grid of patch scores, e.g. 16x16 = 256 patches).
+    4. Gradient checkpointing support for configurable VRAM footprints.
+    5. Fully differentiable forward pass for PGD / TRADES adversarial attacks.
+    """
+    def __init__(self,
+                 num_classes: int = 2,
+                 patches_per_side: int = 16,
+                 mode: str = "both",
+                 pretrained: bool = True,
+                 gradient_checkpointing: bool = False):
+        super().__init__()
+        self.num_classes = num_classes
+        self.patches_per_side = patches_per_side
+        self.num_patches = patches_per_side * patches_per_side
+        self.mode = mode
+        self.gradient_checkpointing = gradient_checkpointing
+
+        import torchvision.models as tv_models
+        weights = tv_models.Wide_ResNet50_2_Weights.DEFAULT if pretrained else None
+        base = tv_models.wide_resnet50_2(weights=weights)
+
+        self.conv1 = base.conv1
+        self.bn1 = base.bn1
+        self.relu = base.relu
+        self.maxpool = base.maxpool
+        self.layer1 = base.layer1
+        self.layer2 = base.layer2
+        self.layer3 = base.layer3
+        self.layer4 = base.layer4
+
+        feature_dim = 2048  # wide_resnet50_2 final block feature dimension
+
+        # Image-level anomaly head
+        self.logits = nn.Linear(feature_dim, num_classes)
+
+        # Patch-level anomaly head (predicts 1 defect score per patch)
+        self.patch_head = nn.Conv2d(feature_dim, 1, kernel_size=1, bias=True)
+
+        # Freeze backbone parameters if pretrained to preserve ImageNet visual features
+        if pretrained:
+            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]:
+                for param in m.parameters():
+                    param.requires_grad = False
+
+        self._init_heads()
+
+    def _init_heads(self):
+        nn.init.kaiming_normal_(self.logits.weight, mode='fan_out', nonlinearity='linear')
+        nn.init.zeros_(self.logits.bias)
+        nn.init.kaiming_normal_(self.patch_head.weight, mode='fan_out', nonlinearity='linear')
+        nn.init.zeros_(self.patch_head.bias)
+
+    def set_mode(self, mode: str):
+        assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
+        self.mode = mode
+
+    def forward(self, x: torch.Tensor):
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+
+        if self.training and self.gradient_checkpointing:
+            x = checkpoint(self.layer1, x, use_reentrant=False)
+            x = checkpoint(self.layer2, x, use_reentrant=False)
+            x = checkpoint(self.layer3, x, use_reentrant=False)
+            features = checkpoint(self.layer4, x, use_reentrant=False)
+        else:
+            x = self.layer1(x)
+            x = self.layer2(x)
+            x = self.layer3(x)
+            features = self.layer4(x)
+
+        # Image-level head
+        pooled = F.adaptive_avg_pool2d(features, 1).view(features.size(0), -1)
+        logits = self.logits(pooled)
+
+        # Patch-level head: pool to patches_per_side x patches_per_side (16x16)
+        patch_features = F.adaptive_avg_pool2d(features, (self.patches_per_side, self.patches_per_side))
+        patch_scores = self.patch_head(patch_features).view(features.size(0), self.num_patches)
+
+        if self.mode == "image":
+            return logits
+        elif self.mode == "patch":
+            return patch_scores
+        else:
+            return logits, patch_scores
+
+
+def _load_checkpoint_if_provided(model: nn.Module, pretrained_path: str = None):
+    import os
+    if pretrained_path and os.path.exists(pretrained_path):
+        data = torch.load(pretrained_path, map_location="cpu")
+        sd = data.get("state_dict", data.get("model_state_dict", data))
+        clean_sd = {k.replace("module.", "").replace("model.", ""): v for k, v in sd.items()}
+        model.load_state_dict(clean_sd, strict=False)
+        print(f"Loaded pretrained weights from {pretrained_path}")
+
+
+def build_wrn_model(
     num_classes: int = 2,
     depth: int = 28,
     width: int = 10,
     patches_per_side: int = 16,
     mode: str = "both",
-    gradient_checkpointing: bool = True,
+    gradient_checkpointing: bool = False,
     device: str = "cpu",
-) -> WideResNet:
-    """Builds and returns the WRN-28-10-Swish model."""
-    model = WideResNet(
-        num_classes=num_classes, depth=depth, width=width,
-        activation_fn=nn.SiLU, num_input_channels=3,
-        patches_per_side=patches_per_side, mode=mode,
-        gradient_checkpointing=gradient_checkpointing,
-    )
+    pretrained: bool = True,
+    pretrained_path: str = None,
+) -> nn.Module:
+    """
+    Builds and returns the WideResNet model.
+    When pretrained=True and pretrained_path is None, instantiates ImageNet-pretrained WideResNet-50-2.
+    When pretrained=False, constructs WideResNet-28-10-Swish from scratch.
+    If pretrained_path is provided, loads weights from that path.
+    """
+    if pretrained and pretrained_path is None:
+        model = PretrainedWideResNet(
+            num_classes=num_classes,
+            patches_per_side=patches_per_side,
+            mode=mode,
+            pretrained=True,
+            gradient_checkpointing=gradient_checkpointing
+        )
+    else:
+        model = WideResNet(
+            num_classes=num_classes, depth=depth, width=width,
+            activation_fn=nn.SiLU, num_input_channels=3,
+            patches_per_side=patches_per_side, mode=mode,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        if pretrained_path is not None:
+            _load_checkpoint_if_provided(model, pretrained_path)
+
     return model.to(device)
 
 
@@ -191,14 +317,34 @@ def build_ramp_model(
     width: int = 10,
     patches_per_side: int = 16,
     mode: str = "both",
-    gradient_checkpointing: bool = True,
+    gradient_checkpointing: bool = False,
     device: str = "cpu",
-) -> WideResNet:
-    """Builds and returns the RAMP WRN-28-10-ReLU model."""
-    model = WideResNet(
-        num_classes=num_classes, depth=depth, width=width,
-        activation_fn=nn.ReLU, num_input_channels=3,
-        patches_per_side=patches_per_side, mode=mode,
-        gradient_checkpointing=gradient_checkpointing,
-    )
+    pretrained: bool = True,
+    pretrained_path: str = None,
+) -> nn.Module:
+    """
+    Builds and returns the RAMP WideResNet model.
+    When pretrained=True and pretrained_path is None, instantiates ImageNet-pretrained WideResNet-50-2.
+    When pretrained=False, constructs WideResNet-28-10-ReLU from scratch.
+    If pretrained_path is provided, loads weights from that path.
+    """
+    if pretrained and pretrained_path is None:
+        model = PretrainedWideResNet(
+            num_classes=num_classes,
+            patches_per_side=patches_per_side,
+            mode=mode,
+            pretrained=True,
+            gradient_checkpointing=gradient_checkpointing
+        )
+    else:
+        model = WideResNet(
+            num_classes=num_classes, depth=depth, width=width,
+            activation_fn=nn.ReLU, num_input_channels=3,
+            patches_per_side=patches_per_side, mode=mode,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        if pretrained_path is not None:
+            _load_checkpoint_if_provided(model, pretrained_path)
+
     return model.to(device)
+

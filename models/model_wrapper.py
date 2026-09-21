@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from typing import Optional, Dict, Any
 from sklearn.metrics import roc_curve
 
-from .wideresnet import build_diffusion_model, build_ramp_model
+from .wideresnet import build_wrn_model, build_ramp_model
 from .dino_patchguard import build_dino_model
 from datasets.utils import get_auc
 
@@ -235,46 +235,51 @@ def load_model_weights(model: nn.Module, checkpoint_path: str, device: str = "cp
 
 
 def get_model(model_name: str,
-              training_type: str = "diffusion",
+              training_type: str = "standard",
               mode: str = "both",
               num_classes: int = 2,
               image_size: int = 224,
               device: str = "cpu",
-              gradient_checkpointing: bool = True,
+              gradient_checkpointing: bool = False,
               target_size: Optional[int] = None,
               checkpoint_path: Optional[str] = None,
-              pretrained: bool = False,
+              pretrained: bool = True,
+              pretrained_path: Optional[str] = None,
               triage_mode: str = "both") -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
     Supported model architectures: 'wrn', 'dino', 'cait'
-    Supported adversarial training types: 'diffusion', 'ramp'
+    Supported adversarial training types: 'standard', 'ramp'
     """
     model_name = model_name.lower()
     training_type = training_type.lower()
     patches_per_side = image_size // 14  # default patch size 14
 
-    if model_name in ["wrn", "wideresnet", "diffusion"]:
-        if training_type == "diffusion":
-            base_model = build_diffusion_model(
+    if model_name in ["wrn", "wideresnet"]:
+        if training_type == "standard":
+            base_model = build_wrn_model(
                 num_classes=num_classes,
                 patches_per_side=patches_per_side,
                 mode=mode,
                 gradient_checkpointing=gradient_checkpointing,
-                device=device
+                device=device,
+                pretrained=pretrained,
+                pretrained_path=pretrained_path,
             )
-            display_name = "WRN-Diffusion"
+            display_name = "WRN"
         elif training_type == "ramp":
             base_model = build_ramp_model(
                 num_classes=num_classes,
                 patches_per_side=patches_per_side,
                 mode=mode,
                 gradient_checkpointing=gradient_checkpointing,
-                device=device
+                device=device,
+                pretrained=pretrained,
+                pretrained_path=pretrained_path,
             )
             display_name = "WRN-RAMP"
         else:
-            raise ValueError(f"Unknown training_type '{training_type}' for WRN. Must be 'diffusion' or 'ramp'.")
+            raise ValueError(f"Unknown training_type '{training_type}' for WRN. Must be 'standard' or 'ramp'.")
 
     elif model_name in ["dino", "patchguard"]:
         base_model = build_dino_model(
@@ -283,7 +288,7 @@ def get_model(model_name: str,
             pretrained=pretrained,
             device=device
         )
-        display_name = f"DINO-{training_type.upper()}"
+        display_name = "DINO"
 
     elif model_name == "cait":
         raise NotImplementedError("CaiT model architecture is not yet implemented.")

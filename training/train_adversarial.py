@@ -2,7 +2,7 @@
 Adversarial Training Engine for VisA and MVTec
 ==============================================
 Implements both the DM-Improves-AT (Wang et al., 2023) TRADES + Weight Averaging
-methodology and standard PGD-AT for anomaly detection models (Diffusion, RAMP, DINO).
+methodology and standard PGD-AT for anomaly detection models (WRN, RAMP, DINO).
 Supports image-level binary classification and patch-level anomaly detection.
 """
 
@@ -66,6 +66,7 @@ def train_epoch_trades(model,
                        clip_grad: float = 1.0,
                        mode: str = "both",
                        patch_size: int = 14,
+                       adv_train: bool = True,
                        scaler=None,
                        use_amp: bool = False,
                        amp_dtype=torch.bfloat16):
@@ -79,11 +80,12 @@ def train_epoch_trades(model,
     step = global_step
     use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
     model_size = getattr(model, "target_size", None)
+    eff_steps = step_train if adv_train else 0
+    eff_beta = beta if adv_train else 0.0
 
     for batch in train_loader:
         clean_images = batch[0].to(device)
         foreground_masks = batch[3].to(device)
-        is_aux = batch[4].to(device) if len(batch) >= 5 else torch.zeros(clean_images.size(0), dtype=torch.long, device=device)
         bs = clean_images.size(0)
         img_dim = clean_images.shape[-1]
 
@@ -103,8 +105,8 @@ def train_epoch_trades(model,
                 masks=norm_masks,
                 step_size=2.0 / 255.0,
                 epsilon=epsilon_train,
-                perturb_steps=step_train,
-                beta=beta,
+                perturb_steps=eff_steps,
+                beta=eff_beta,
                 label_smoothing=label_smoothing,
                 pos_weight=pos_weight,
                 mode=mode
@@ -132,8 +134,8 @@ def train_epoch_trades(model,
                 masks=patch_masks,
                 step_size=2.0 / 255.0,
                 epsilon=epsilon_train,
-                perturb_steps=step_train,
-                beta=beta,
+                perturb_steps=eff_steps,
+                beta=eff_beta,
                 label_smoothing=label_smoothing,
                 pos_weight=pos_weight,
                 mode=mode
@@ -276,10 +278,10 @@ def run_adversarial_training(config: dict):
     dataset_name = config.get("dataset", "visa").lower()
     class_name = config.get("class_name", "candle").lower()
     model_name = config.get("model_name", "wrn").lower()
-    training_type = config.get("training_type", "diffusion").lower()
+    training_type = config.get("training_type", DEFAULT_CONFIG["training_type"]).lower()
     mode = config.get("mode", "both")
     image_size = config.get("image_size", 224)
-    epochs = config.get("epochs", 100)
+    epochs = config.get("epochs", DEFAULT_CONFIG["epochs"])
     batch_size = config.get("batch_size", config.get("train_batch_size", 16))
     lr = config.get("lr", 0.001)
     weight_decay = config.get("weight_decay", 5e-4)
@@ -295,13 +297,13 @@ def run_adversarial_training(config: dict):
     checkpoint_dir = config.get("checkpoint_dir", "./checkpoints")
     patch_size = config.get("patch_size", 14)
 
-    save_dir = os.path.join(checkpoint_dir, training_type, model_name)
+    save_dir = os.path.join(checkpoint_dir, model_name)
     os.makedirs(save_dir, exist_ok=True)
     save_path_last = os.path.join(save_dir, f"{dataset_name}_{class_name}_last.pth")
     save_path_wa = os.path.join(save_dir, f"{dataset_name}_{class_name}_wa.pth")
 
     print("=" * 75)
-    print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ({training_type.upper()}) ON {dataset_name.upper()} ({class_name})")
+    print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ON {dataset_name.upper()} ({class_name})")
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
     print(f"Mode: {mode} | Batch Size: {batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
@@ -310,52 +312,16 @@ def run_adversarial_training(config: dict):
     print(f"Outputs: {save_path_last} | {save_path_wa}")
     print("=" * 75)
 
-    aux_data_filename = config.get("aux_data_filename", None)
-    aux_data_dir = config.get("aux_data_dir", "data/diffusion_data")
-    auto_generate_diff = config.get("auto_generate_diffusion", True)
-    force_diff_gen = config.get("force_diffusion_gen", False)
-
-    if aux_data_filename is None:
-        potential_aux = os.path.join(aux_data_dir, f"{dataset_name}_{class_name}_aux.npz")
-        if os.path.exists(potential_aux) and not force_diff_gen:
-            aux_data_filename = potential_aux
-            print(f"Auto-detected auxiliary diffusion pool: {aux_data_filename}")
-        elif auto_generate_diff and (training_type == "diffusion" or config.get("unsup_fraction", 0) > 0):
-            print(f"\n[Auto-Diffusion Integration] Auxiliary pool not found. Triggering Diffusion generation for {dataset_name}/{class_name}...")
-            from training.diffusion_engine import ensure_diffusion_aux_pool
-            aux_data_filename = ensure_diffusion_aux_pool(
-                dataset_name=dataset_name,
-                class_name=class_name,
-                data_dir=config.get("data_dir", "data"),
-                aux_data_dir=aux_data_dir,
-                checkpoint_dir=checkpoint_dir,
-                epochs=config.get("diffusion_epochs", 50),
-                batch_size=batch_size,
-                lr=config.get("diffusion_lr", 1e-4),
-                image_size=image_size,
-                generate_samples=config.get("aux_pool_size", 2000),
-                ddim_steps=config.get("ddim_steps", 25),
-                force_generate=force_diff_gen,
-                device=device
-            )
-            cleanup_gpu()
-
-    unsup_fraction = config.get("unsup_fraction", 0.7)
-    if aux_data_filename is not None and os.path.exists(aux_data_filename):
-        print(f"Auxiliary Diffusion Stream Active: {aux_data_filename} (unsup_fraction: {unsup_fraction:.2f})")
-
     # 1. Prepare DataLoaders
     train_loader, test_loader = get_dataloader(
         dataset_name=dataset_name,
         class_name=class_name,
-        data_dir=config.get("data_dir", "data"),
+        data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]),
         image_size=image_size,
         train_batch_size=batch_size,
         test_batch_size=batch_size,
-        num_workers=config.get("num_workers", 2),
+        num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
         seed=config.get("seed", 42),
-        aux_data_filename=aux_data_filename,
-        unsup_fraction=unsup_fraction
     )
 
     # 2. Build Model
@@ -363,11 +329,13 @@ def run_adversarial_training(config: dict):
         model_name=model_name,
         training_type=training_type,
         mode=mode,
-        num_classes=config.get("num_classes", 2),
+        num_classes=config.get("num_classes", DEFAULT_CONFIG["num_classes"]),
         image_size=image_size,
         device=device,
-        gradient_checkpointing=config.get("gradient_checkpointing", True),
-        target_size=config.get("target_size", None)
+        gradient_checkpointing=config.get("gradient_checkpointing", DEFAULT_CONFIG["gradient_checkpointing"]),
+        target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
+        pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
+        pretrained_path=config.get("pretrained_path", None)
     )
 
     # 3. Setup Optimizer with parameter grouping (0 decay on BN)
@@ -418,6 +386,7 @@ def run_adversarial_training(config: dict):
                 clip_grad=clip_grad,
                 mode=mode,
                 patch_size=patch_size,
+                adv_train=config.get("adv_train", True),
                 scaler=scaler,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype
