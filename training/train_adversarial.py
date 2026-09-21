@@ -149,14 +149,16 @@ def train_epoch_trades(model,
             scaled_anom = 0.5 * loss_anom
 
         _backward(scaled_anom, scaler, use_scaler)
-        _clip_and_step(optimizer, scaler, use_scaler, model, clip_grad)
 
         anom_loss_val = float(loss_anom.item())
         del loss_anom, scaled_anom
 
         if not math.isfinite(anom_loss_val):
+            optimizer.zero_grad()
             print(f"[WARNING] NaN/Inf in anomaly TRADES loss, skipping batch", flush=True)
             continue
+
+        _clip_and_step(optimizer, scaler, use_scaler, model, clip_grad)
 
         batch_loss = 0.5 * (norm_loss_val + anom_loss_val)
 

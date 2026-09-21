@@ -141,7 +141,7 @@ def trades_loss(model: nn.Module,
         with torch.amp.autocast(device_type="cuda", enabled=False):
             adv_logits, adv_scores = _unpack_outputs(model(x_adv.float()), mode)
 
-            loss_kl = torch.zeros(1, device=x_adv.device, dtype=torch.float32)
+            loss_kl = torch.tensor(0.0, device=x_adv.device, dtype=torch.float32)
             if adv_logits is not None and p_clean_img is not None:
                 loss_kl = loss_kl + criterion_kl(
                     F.log_softmax(adv_logits.float(), dim=-1),

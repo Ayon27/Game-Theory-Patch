@@ -46,20 +46,25 @@ class WeightAveraging:
         """
         Calibrates BatchNorm running mean and variance of the WA model
         by passing training samples through in train mode without gradients.
-        Preserves pretrained population statistics if using a frozen pretrained backbone.
+        For pretrained backbones, only recalibrates BN in trainable layers (e.g. layer4),
+        preserving frozen early-layer population statistics.
         """
-        base = getattr(self.wa_model, "model", self.wa_model)
-        if getattr(base, "pretrained", False) or getattr(self.wa_model, "pretrained", False):
-            return
+        self.wa_model.train()  # PretrainedWideResNet.train() keeps frozen layers in eval
 
-        self.wa_model.train()
-        # Reset running stats and set momentum to None for cumulative moving average
+        # Only reset BN layers that have trainable parameters
         momentums = {}
         for m in self.wa_model.modules():
             if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
+                # Skip BN layers whose weights are frozen (pretrained early layers)
+                if m.weight is not None and not m.weight.requires_grad:
+                    continue
                 momentums[m] = m.momentum
                 m.reset_running_stats()
-                m.momentum = None
+                m.momentum = None  # cumulative moving average
+
+        if not momentums:
+            self.wa_model.eval()
+            return  # nothing to calibrate
 
         batches_processed = 0
         for batch in loader:
