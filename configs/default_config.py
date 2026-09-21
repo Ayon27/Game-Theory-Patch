@@ -58,10 +58,10 @@ DEFAULT_CONFIG = {
     "lr": 0.001,                           # Learning rate
     "optimizer": "sgd",                    # 'sgd' (DM-Improves-AT with Nesterov) or 'adamw'
     "weight_decay": 5e-4,                  # Optimizer weight decay (0 on BN/biases)
-    "beta": 1.0,                           # TRADES trade-off parameter (tuned for anomaly detection)
+    "beta": 5.0,                           # TRADES trade-off parameter (DM-Improves-AT standard: 5.0)
     "tau": 0.995,                          # WA shadow model EMA decay (DM-Improves-AT)
-    "ls": 0.0,                             # Label smoothing parameter (0.0 for crisp binary decision)
-    "pos_weight": 25.0,                    # Positive class weight for spatial patch BCE (balances 98% background)
+    "ls": 0.1,                             # Label smoothing parameter (DM-Improves-AT standard: 0.1)
+    "pos_weight": 3.0,                     # Positive class weight for spatial patch BCE (balanced for anomaly recall)
     "clip_grad": 1.0,                      # Gradient clipping max norm
     "adv_train": True,                     # Enable adversarial training (PGD-AT / TRADES)
     "step_train": 10,                      # PGD attack steps during training (DM-Improves-AT standard: 10)

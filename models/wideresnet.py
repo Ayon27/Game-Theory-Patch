@@ -216,25 +216,27 @@ class PretrainedWideResNet(nn.Module):
 
         self.pretrained = pretrained
 
-        # Freeze backbone parameters if pretrained to preserve ImageNet visual features
+        # Freeze early backbone parameters if pretrained, while allowing layer4 to adapt to defect features
         if pretrained:
-            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]:
+            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3]:
                 for param in m.parameters():
                     param.requires_grad = False
                 m.eval()
+            for param in self.layer4.parameters():
+                param.requires_grad = True
 
         self._init_heads()
 
     def _init_heads(self):
-        nn.init.kaiming_normal_(self.logits.weight, mode='fan_out', nonlinearity='linear')
+        nn.init.kaiming_normal_(self.logits.weight, mode='fan_in', nonlinearity='linear')
         nn.init.zeros_(self.logits.bias)
-        nn.init.kaiming_normal_(self.patch_head.weight, mode='fan_out', nonlinearity='linear')
+        nn.init.kaiming_normal_(self.patch_head.weight, mode='fan_in', nonlinearity='linear')
         nn.init.zeros_(self.patch_head.bias)
 
     def train(self, mode: bool = True):
         super().train(mode)
         if getattr(self, "pretrained", False) and mode:
-            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]:
+            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3]:
                 m.eval()
 
     def set_mode(self, mode: str):

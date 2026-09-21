@@ -100,10 +100,14 @@ def trades_loss(model: nn.Module,
                 pos_weight: float = DEFAULT_CONFIG["pos_weight"],
                 mode: str = DEFAULT_CONFIG["mode"]) -> Tuple[torch.Tensor, dict]:
     """
-    TRADES Training Loss formulation adapted from DM-Improves-AT (Wang et al., 2023).
+    Multi-Task TRADES Training Loss formulation adapted from DM-Improves-AT (Wang et al., 2023).
     Minimizes:
         L_trades = L_clean(x_natural) + beta * L_robust(x_adv, x_natural)
-    where x_adv maximizes the KL divergence between clean and perturbed predictions.
+    where:
+        L_clean = SmoothCE(logits, y) + PatchBCE(scores, masks)
+        L_robust = KL(logits_adv || logits_clean) + BernoulliKL(scores_adv || scores_clean)
+    Uses exact Bernoulli KL divergence (BCE minus clean Shannon entropy) so robust loss strictly
+    reaches 0.0 when x_adv == x_natural.
     """
     criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
     criterion_kl = nn.KLDivLoss(reduction='batchmean')
@@ -116,16 +120,20 @@ def trades_loss(model: nn.Module,
     delta = torch.empty_like(x_natural).uniform_(-epsilon, epsilon)
     x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
 
-    # Precompute clean reference output (detached)
+    # Precompute clean reference output (detached anchors)
     with torch.no_grad():
         clean_logits, clean_scores = _unpack_outputs(model(x_natural), mode)
         p_clean_img = F.softmax(clean_logits, dim=-1) if clean_logits is not None else None
         p_clean_patch = torch.sigmoid(clean_scores) if clean_scores is not None else None
+        if p_clean_patch is not None:
+            # Precompute clean Bernoulli entropy: H(p) = -p*log(p) - (1-p)*log(1-p)
+            p_c = torch.clamp(p_clean_patch, 1e-7, 1.0 - 1e-7)
+            h_clean_patch = - (p_c * torch.log(p_c) + (1.0 - p_c) * torch.log(1.0 - p_c))
 
     if torch.cuda.is_available():
         torch.clear_autocast_cache()
 
-    # ─── Inner Maximization (TRADES Attack) ───
+    # ─── Inner Maximization (Multi-Task TRADES Attack) ───
     for _ in range(perturb_steps):
         x_adv.requires_grad_(True)
         adv_logits, adv_scores = _unpack_outputs(model(x_adv), mode)
@@ -134,7 +142,10 @@ def trades_loss(model: nn.Module,
         if adv_logits is not None and p_clean_img is not None:
             loss_kl = loss_kl + criterion_kl(F.log_softmax(adv_logits, dim=-1), p_clean_img)
         if adv_scores is not None and p_clean_patch is not None:
-            loss_kl = loss_kl + F.binary_cross_entropy_with_logits(adv_scores, p_clean_patch)
+            # Exact Bernoulli KL divergence: BCE(q, p) - H(p)
+            bce_adv = F.binary_cross_entropy_with_logits(adv_scores, p_clean_patch, reduction='none')
+            patch_kl = (bce_adv - h_clean_patch).mean()
+            loss_kl = loss_kl + patch_kl
 
         grad = torch.autograd.grad(loss_kl, x_adv)[0]
         x_adv = x_adv.detach() + step_size * torch.sign(grad.detach())
@@ -147,7 +158,7 @@ def trades_loss(model: nn.Module,
     if torch.cuda.is_available():
         torch.clear_autocast_cache()
 
-    # ─── Outer Minimization (TRADES Objective) ───
+    # ─── Outer Minimization (TRADES Multi-Task Objective) ───
     logits_clean, scores_clean = _unpack_outputs(model(x_natural), mode)
     track_bn_stats(model, False)
     logits_adv, scores_adv = _unpack_outputs(model(x_adv), mode)
@@ -155,14 +166,27 @@ def trades_loss(model: nn.Module,
 
     loss_clean = 0.0
     loss_robust = 0.0
+
+    # 1. Clean Loss
+    if logits_clean is not None and y is not None:
+        loss_clean = loss_clean + criterion_ce(logits_clean, y)
+    if scores_clean is not None and masks is not None:
+        loss_clean = loss_clean + criterion_patch_bce(scores_clean, masks)
+
+    # 2. Robust Invariance Loss (zero-centered: strictly 0.0 when adv == clean)
     if logits_clean is not None:
-        if y is not None:
-            loss_clean = loss_clean + criterion_ce(logits_clean, y)
-        loss_robust = loss_robust + criterion_kl(F.log_softmax(logits_adv, dim=-1), F.softmax(logits_clean, dim=-1).detach())
+        loss_robust = loss_robust + criterion_kl(
+            F.log_softmax(logits_adv, dim=-1),
+            F.softmax(logits_clean, dim=-1).detach()
+        )
     if scores_clean is not None:
-        if masks is not None:
-            loss_clean = loss_clean + criterion_patch_bce(scores_clean, masks)
-        loss_robust = loss_robust + F.binary_cross_entropy_with_logits(scores_adv, torch.sigmoid(scores_clean).detach())
+        p_c_clean = torch.sigmoid(scores_clean).detach()
+        p_c_clamped = torch.clamp(p_c_clean, 1e-7, 1.0 - 1e-7)
+        h_clean = - (p_c_clamped * torch.log(p_c_clamped) + (1.0 - p_c_clamped) * torch.log(1.0 - p_c_clamped))
+        bce_adv = F.binary_cross_entropy_with_logits(scores_adv, p_c_clean, reduction='none')
+        # Clamp to >= 0 to prevent negative precision underflows
+        patch_kl = torch.clamp(bce_adv - h_clean, min=0.0).mean()
+        loss_robust = loss_robust + patch_kl
 
     loss_total = loss_clean + beta * loss_robust
 
