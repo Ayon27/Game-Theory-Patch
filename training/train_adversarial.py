@@ -114,14 +114,15 @@ def train_epoch_trades(model,
             )
             scaled_norm = 0.5 * loss_norm
 
-        _backward(scaled_norm, scaler, use_scaler)
         norm_loss_val = float(loss_norm.item())
-        del loss_norm, scaled_norm
-
         if not math.isfinite(norm_loss_val):
             optimizer.zero_grad()
+            del loss_norm, scaled_norm
             print(f"[WARNING] NaN/Inf in normal TRADES loss, skipping batch", flush=True)
             continue
+
+        _backward(scaled_norm, scaler, use_scaler)
+        del loss_norm, scaled_norm
 
         # 2. Pseudo-Anomalies TRADES
         aug_images, aug_masks = anomaly_generator(clean_images, foreground_masks)
@@ -148,15 +149,15 @@ def train_epoch_trades(model,
             )
             scaled_anom = 0.5 * loss_anom
 
-        _backward(scaled_anom, scaler, use_scaler)
-
         anom_loss_val = float(loss_anom.item())
-        del loss_anom, scaled_anom
-
         if not math.isfinite(anom_loss_val):
             optimizer.zero_grad()
+            del loss_anom, scaled_anom
             print(f"[WARNING] NaN/Inf in anomaly TRADES loss, skipping batch", flush=True)
             continue
+
+        _backward(scaled_anom, scaler, use_scaler)
+        del loss_anom, scaled_anom
 
         _clip_and_step(optimizer, scaler, use_scaler, model, clip_grad)
 

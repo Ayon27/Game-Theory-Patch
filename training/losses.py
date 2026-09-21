@@ -126,10 +126,13 @@ def trades_loss(model: nn.Module,
             clean_logits, clean_scores = _unpack_outputs(model(x_natural.float()), mode)
         p_clean_img = F.softmax(clean_logits.float(), dim=-1) if clean_logits is not None else None
         p_clean_patch = torch.sigmoid(clean_scores.float()) if clean_scores is not None else None
-        if p_clean_patch is not None:
-            # Precompute clean Bernoulli entropy: H(p) = -p*log(p) - (1-p)*log(1-p)
-            p_c = torch.clamp(p_clean_patch, 1e-7, 1.0 - 1e-7)
-            h_clean_patch = - (p_c * torch.log(p_c) + (1.0 - p_c) * torch.log(1.0 - p_c))
+        h_clean_patch = None
+        if clean_scores is not None and p_clean_patch is not None:
+            # Precompute clean Bernoulli entropy: H(p) = BCEWithLogits(s_clean, p) in FP32
+            # Identical to -p*log(p) - (1-p)*log(1-p), but numerically stable against log(0)
+            h_clean_patch = F.binary_cross_entropy_with_logits(
+                clean_scores.float(), p_clean_patch.float(), reduction='none'
+            )
 
     if torch.cuda.is_available():
         torch.clear_autocast_cache()
@@ -147,7 +150,7 @@ def trades_loss(model: nn.Module,
                     F.log_softmax(adv_logits.float(), dim=-1),
                     p_clean_img.float()
                 )
-            if adv_scores is not None and p_clean_patch is not None:
+            if adv_scores is not None and p_clean_patch is not None and h_clean_patch is not None:
                 # Exact Bernoulli KL divergence: BCE(q, p) - H(p), clamped >= 0
                 bce_adv = F.binary_cross_entropy_with_logits(
                     adv_scores.float(), p_clean_patch.float(), reduction='none'
@@ -182,16 +185,19 @@ def trades_loss(model: nn.Module,
         loss_clean = loss_clean + criterion_patch_bce(scores_clean, masks)
 
     # 2. Robust Invariance Loss (zero-centered: strictly 0.0 when adv == clean)
-    if logits_clean is not None:
+    if logits_clean is not None and logits_adv is not None:
         loss_robust = loss_robust + criterion_kl(
-            F.log_softmax(logits_adv, dim=-1),
-            F.softmax(logits_clean, dim=-1).detach()
+            F.log_softmax(logits_adv.float(), dim=-1),
+            F.softmax(logits_clean.float(), dim=-1).detach()
         )
-    if scores_clean is not None:
-        p_c_clean = torch.sigmoid(scores_clean).detach()
-        p_c_clamped = torch.clamp(p_c_clean, 1e-7, 1.0 - 1e-7)
-        h_clean = - (p_c_clamped * torch.log(p_c_clamped) + (1.0 - p_c_clamped) * torch.log(1.0 - p_c_clamped))
-        bce_adv = F.binary_cross_entropy_with_logits(scores_adv, p_c_clean, reduction='none')
+    if scores_clean is not None and scores_adv is not None:
+        s_clean_f = scores_clean.float()
+        s_adv_f = scores_adv.float()
+        p_c_clean = torch.sigmoid(s_clean_f).detach()
+        # Stable Bernoulli KL divergence: BCEWithLogits(s_adv, p) - BCEWithLogits(s_clean, p)
+        # Evaluated in FP32 to prevent precision underflow / NaN in AMP (BF16/FP16)
+        h_clean = F.binary_cross_entropy_with_logits(s_clean_f, p_c_clean, reduction='none')
+        bce_adv = F.binary_cross_entropy_with_logits(s_adv_f, p_c_clean, reduction='none')
         # Clamp to >= 0 to prevent negative precision underflows
         patch_kl = torch.clamp(bce_adv - h_clean, min=0.0).mean()
         loss_robust = loss_robust + patch_kl

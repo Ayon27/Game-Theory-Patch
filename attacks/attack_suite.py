@@ -22,10 +22,12 @@ class PatchAttackLoss(torch.nn.Module):
     and suppresses anomaly scores on genuine defect patches (inducing missed detections).
     """
     def forward(self, patch_scores: torch.Tensor, patch_masks: torch.Tensor):
-        zeros_count = (patch_masks == 0).sum(dim=1)
-        non_zeros_count = (patch_masks != 0).sum(dim=1)
-        normal_loss = ((1.0 - patch_masks) * patch_scores).sum(dim=1) / (zeros_count + 1e-8)
-        anomalous_loss = (patch_masks * patch_scores).sum(dim=1) / (non_zeros_count + 1e-8)
+        zeros_count = torch.clamp((patch_masks == 0).sum(dim=1).float(), min=1.0)
+        non_zeros_count = torch.clamp((patch_masks != 0).sum(dim=1).float(), min=1.0)
+        has_zeros = ((patch_masks == 0).sum(dim=1) > 0).float()
+        has_non_zeros = ((patch_masks != 0).sum(dim=1) > 0).float()
+        normal_loss = (((1.0 - patch_masks) * patch_scores).sum(dim=1) / zeros_count) * has_zeros
+        anomalous_loss = ((patch_masks * patch_scores).sum(dim=1) / non_zeros_count) * has_non_zeros
         loss_indiv = normal_loss - anomalous_loss
         return loss_indiv, loss_indiv.sum()
 
