@@ -15,7 +15,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from configs.default_config import DEFAULT_CONFIG, set_seed
+from configs.default_config import DEFAULT_CONFIG, set_seed, get_class_beta
 from datasets.utils import get_dataloader, patchify, label_patch
 from datasets.pseudo_anomaly import AnomalyGenerator
 from models.model_wrapper import get_model
@@ -313,7 +313,8 @@ def run_adversarial_training(config: dict):
     lr = config.get("lr", DEFAULT_CONFIG["lr"])
     weight_decay = config.get("weight_decay", DEFAULT_CONFIG["weight_decay"])
     training_mode = config.get("training_mode", DEFAULT_CONFIG["training_mode"]).lower()
-    beta = config.get("beta", DEFAULT_CONFIG["beta"])
+    raw_beta = config.get("beta", DEFAULT_CONFIG["beta"])
+    beta = get_class_beta(dataset_name, class_name, raw_beta)
     tau = config.get("tau", DEFAULT_CONFIG["tau"])
     label_smoothing = config.get("ls", DEFAULT_CONFIG["ls"])
     pos_weight = config.get("pos_weight", DEFAULT_CONFIG["pos_weight"])
@@ -329,12 +330,13 @@ def run_adversarial_training(config: dict):
     save_path_last = os.path.join(save_dir, f"{dataset_name}_{class_name}_last.pth")
     save_path_wa = os.path.join(save_dir, f"{dataset_name}_{class_name}_wa.pth")
 
+    adaptive_note = " (Adaptive subtle defect tuning)" if beta != raw_beta else ""
     print("=" * 75)
     print(f"STARTING ADVERSARIAL TRAINING: {model_name.upper()} ON {dataset_name.upper()} ({class_name})")
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
     print(f"Mode: {mode} | Train Batch: {train_batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
-        print(f"TRADES Beta: {beta} | Pos Weight: {pos_weight} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
+        print(f"TRADES Beta: {beta}{adaptive_note} | Pos Weight: {pos_weight} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
     print(f"PGD Steps: {step_train} | Epsilon: {epsilon_train * 255:.1f}/255 | Clip Grad: {clip_grad}")
     print(f"Outputs: {save_path_last} | {save_path_wa}")
     print("=" * 75)
@@ -362,7 +364,8 @@ def run_adversarial_training(config: dict):
         gradient_checkpointing=config.get("gradient_checkpointing", DEFAULT_CONFIG["gradient_checkpointing"]),
         target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
         pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-        pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"])
+        pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
+        triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
     )
 
     # 3. Setup Optimizer with parameter grouping (0 decay on BN)
@@ -454,7 +457,8 @@ def run_adversarial_training(config: dict):
 
     elapsed = time.time() - start_time
     print(f"\nTraining completed in {elapsed / 60:.2f} minutes.")
-    res_path = save_path_wa if wa_helper is not None else save_path_last
+    # Prioritize standard last checkpoint for sharp spatial anomaly localization
+    res_path = save_path_last
 
     # Automated Clean Evaluation Post-Training
     if config.get("eval_clean", DEFAULT_CONFIG["eval_clean"]):
@@ -463,18 +467,22 @@ def run_adversarial_training(config: dict):
         print("-" * 75)
         try:
             last_metrics = expert_wrapper.evaluate_dataloader(test_loader)
-            print(f"[{class_name.upper()} - LAST] Clean Acc: {last_metrics.get('accuracy', 0.0):.2f}% | "
+            last_topk = last_metrics.get('topk_accuracy', last_metrics.get('accuracy', 0.0))
+            last_head = last_metrics.get('head_accuracy', last_metrics.get('calibrated_logit_acc', 0.0))
+            print(f"[{class_name.upper()} - LAST] Top-k Acc: {last_topk:.2f}% (Head Acc: {last_head:.2f}%) | "
                   f"Img AUROC: {last_metrics.get('image_auroc', 0.0):.2f}% | "
                   f"Pix AUROC: {last_metrics.get('pixel_auroc', 0.0):.2f}%")
 
             if wa_helper is not None:
                 wa_expert = wa_helper.get_model()
                 wa_metrics = wa_expert.evaluate_dataloader(test_loader)
-                delta_acc = wa_metrics.get('accuracy', 0.0) - last_metrics.get('accuracy', 0.0)
-                sign = "+" if delta_acc > 0 else ""
-                print(f"[{class_name.upper()} - WA  ] Clean Acc: {wa_metrics.get('accuracy', 0.0):.2f}% | "
+                wa_topk = wa_metrics.get('topk_accuracy', wa_metrics.get('accuracy', 0.0))
+                wa_head = wa_metrics.get('head_accuracy', wa_metrics.get('calibrated_logit_acc', 0.0))
+                delta_topk = wa_topk - last_topk
+                sign = "+" if delta_topk > 0 else ""
+                print(f"[{class_name.upper()} - WA  ] Top-k Acc: {wa_topk:.2f}% (Head Acc: {wa_head:.2f}%) | "
                       f"Img AUROC: {wa_metrics.get('image_auroc', 0.0):.2f}% | "
-                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0):.2f}% | WA Gain: {sign}{delta_acc:.2f}%")
+                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0):.2f}% | WA Gain: {sign}{delta_topk:.2f}%")
         except Exception as e:
             print(f"[WARNING] Post-training clean evaluation encountered an error: {e}")
         print("-" * 75 + "\n")

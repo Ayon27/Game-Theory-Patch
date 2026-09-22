@@ -47,6 +47,13 @@ def main():
         cls_config = config.copy()
         cls_config["class_name"] = cls
 
+        ckpt_dir = Path(config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])) / config.get("model_name", DEFAULT_CONFIG["model_name"])
+        expected_ckpt = ckpt_dir / f"{dataset}_{cls}_last.pth"
+        if config.get("skip_existing", False) and expected_ckpt.exists():
+            print(f"[SKIP] Checkpoint already exists for class '{cls}' at {expected_ckpt}. Skipping training.")
+            completed.append((cls, str(expected_ckpt)))
+            continue
+
         try:
             ckpt_path = run_adversarial_training(cls_config)
             completed.append((cls, ckpt_path))

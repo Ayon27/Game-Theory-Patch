@@ -31,6 +31,23 @@ VISA_CLASSES = [
     "pcb2", "pcb3", "pcb4", "pipe_fryum"
 ]
 
+# Classes with subtle/tiny defects where high beta (5.0) causes representation collapse
+SUBTLE_ANOMALY_BETA = {
+    "visa": {
+        "capsules": 1.5,
+        "fryum": 2.0,
+    }
+}
+
+
+def get_class_beta(dataset: str, class_name: str, beta: float = None) -> float:
+    """Returns class-adaptive TRADES beta if beta is unspecified or at default (5.0)."""
+    default_beta = DEFAULT_CONFIG["beta"]
+    if beta is None or beta == default_beta:
+        subtle_map = SUBTLE_ANOMALY_BETA.get(str(dataset).lower(), {})
+        return subtle_map.get(str(class_name).lower(), default_beta)
+    return beta
+
 DEFAULT_CONFIG = {
     # ─── Dataset & Data Loading ───
     "dataset": "visa",                     # 'visa' or 'mvtec'
@@ -75,7 +92,8 @@ DEFAULT_CONFIG = {
     "eval_clean": True,                    # Automatically evaluate clean accuracy and AUROC post-training
     "pretrained": True,                   # Load pretrained weights (e.g. ImageNet for WRN or ViT for DINO)
     "pretrained_path": None,               # Optional explicit path to custom pretrained checkpoint file
-    "triage_mode": "both",                 # 'both', 'topk' (patch-pooled), or 'head' (linear classification head)
+    "triage_mode": "topk",                 # 'topk' (patch-pooled anomaly triage), 'head', or 'both'
+    "skip_existing": False,                # Skip classes whose final checkpoint already exists
 
     # ─── Adversarial Evaluation & Attacks ───
     "attack_type": "all",                  # 'all', 'pgd', 'apgd_linf', 'apgd_l2', 'apgd_l1', 'mim', 'ae_saga'
@@ -144,6 +162,7 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=D["pretrained"], help="Use pretrained backbone weights.")
     parser.add_argument("--pretrained_path", type=str, default=D["pretrained_path"], help="Path to custom pretrained checkpoint file.")
     parser.add_argument("--triage_mode", type=str, default=D["triage_mode"], choices=["both", "topk", "head"], help="Triage evaluation mode.")
+    parser.add_argument("--skip_existing", action=argparse.BooleanOptionalAction, default=False, help="Skip training if checkpoint already exists.")
 
     # Adversarial Evaluation & Attacks
     parser.add_argument("--attack_type", type=str, default=D["attack_type"],

@@ -25,7 +25,7 @@ BOUNDS = {
         "grid": (14, 86), "leather": (14, 86), "tile": (14, 86)
     },
     "visa": {
-        "candle": (14, 86), "capsules": (6, 86), "cashew": (10, 86),
+        "candle": (14, 86), "capsules": (4, 25), "cashew": (10, 86),
         "chewinggum": (14, 86), "fryum": (6, 15), "macaroni1": (14, 86),
         "macaroni2": (14, 86), "pcb1": (14, 86), "pcb2": (14, 86),
         "pcb3": (14, 86), "pcb4": (14, 86), "pipe_fryum": (14, 86)
