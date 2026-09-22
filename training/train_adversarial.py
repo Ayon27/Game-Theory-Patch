@@ -77,6 +77,8 @@ def train_epoch_trades(model,
     """
     model.train()
     total_loss = 0.0
+    total_clean = 0.0
+    total_robust = 0.0
     total_samples = 0
     step = global_step
     use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
@@ -162,6 +164,8 @@ def train_epoch_trades(model,
         _clip_and_step(optimizer, scaler, use_scaler, model, clip_grad)
 
         batch_loss = 0.5 * (norm_loss_val + anom_loss_val)
+        batch_clean = 0.5 * (m_norm.get("clean_loss", norm_loss_val) + m_anom.get("clean_loss", anom_loss_val))
+        batch_robust = 0.5 * (m_norm.get("robust_loss", 0.0) + m_anom.get("robust_loss", 0.0))
 
         # Update Weight Averaging shadow model
         if wa_helper is not None:
@@ -169,10 +173,19 @@ def train_epoch_trades(model,
         step += 1
 
         total_loss += batch_loss * bs
+        total_clean += batch_clean * bs
+        total_robust += batch_robust * bs
         total_samples += bs
 
     avg_loss = total_loss / total_samples if total_samples > 0 else 0.0
-    return avg_loss, step
+    avg_clean = total_clean / total_samples if total_samples > 0 else 0.0
+    avg_robust = total_robust / total_samples if total_samples > 0 else 0.0
+    metrics = {
+        "total": avg_loss,
+        "clean": avg_clean,
+        "robust": avg_robust,
+    }
+    return metrics, step
 
 
 def train_epoch_pgd_at(model,
@@ -426,7 +439,9 @@ def run_adversarial_training(config: dict):
 
         scheduler.step()
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
-            print(f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {epoch_loss:.5f} - LR: {scheduler.get_last_lr()[0]:.6f}", flush=True)
+            loss_dict = epoch_loss if isinstance(epoch_loss, dict) else {"total": epoch_loss}
+            clean_info = f" (Clean: {loss_dict['clean']:.4f}, Robust: {loss_dict['robust']:.4f})" if "clean" in loss_dict else ""
+            print(f"Epoch [{epoch:03d}/{epochs:03d}] - Loss: {loss_dict['total']:.5f}{clean_info} - LR: {scheduler.get_last_lr()[0]:.6f}", flush=True)
 
         # Checkpoint saving
         if epoch % config.get("save_checkpoint_interval", DEFAULT_CONFIG["save_checkpoint_interval"]) == 0 or epoch == epochs:
