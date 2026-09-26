@@ -391,7 +391,7 @@ def run_adversarial_training(config: dict):
         print(f"Native Mixed Precision Active: AMP ({'BF16' if amp_dtype == torch.bfloat16 else 'FP16'})")
 
     # 5. Setup Weight Averaging (WA) for DM-Improves-AT
-    wa_helper = WeightAveraging(expert_wrapper, tau=tau) if training_mode == "trades" else None
+    wa_helper = None 
     criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing, pos_weight=pos_weight)
 
     # 6. Training Loop
