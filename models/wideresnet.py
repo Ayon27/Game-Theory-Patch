@@ -207,13 +207,12 @@ class PretrainedWideResNet(nn.Module):
         self.layer4 = base.layer4
 
         feature_dim = 2048  # wide_resnet50_2 final block feature dimension
-        layer2_dim = 512    # wide_resnet50_2 layer2 feature dimension (28x28)
 
         # Image-level anomaly head
         self.logits = nn.Linear(feature_dim, num_classes)
 
-        # Patch-level anomaly head branched from layer2 for high spatial resolution
-        self.patch_head = nn.Conv2d(layer2_dim, 1, kernel_size=1, bias=True)
+        # Patch-level anomaly head (predicts 1 defect score per patch)
+        self.patch_head = nn.Conv2d(feature_dim, 1, kernel_size=1, bias=True)
 
         self.pretrained = pretrained
 
@@ -252,21 +251,21 @@ class PretrainedWideResNet(nn.Module):
 
         if self.training and self.gradient_checkpointing:
             x = checkpoint(self.layer1, x, use_reentrant=False)
-            l2_out = checkpoint(self.layer2, x, use_reentrant=False)
-            x = checkpoint(self.layer3, l2_out, use_reentrant=False)
+            x = checkpoint(self.layer2, x, use_reentrant=False)
+            x = checkpoint(self.layer3, x, use_reentrant=False)
             features = checkpoint(self.layer4, x, use_reentrant=False)
         else:
             x = self.layer1(x)
-            l2_out = self.layer2(x)
-            x = self.layer3(l2_out)
+            x = self.layer2(x)
+            x = self.layer3(x)
             features = self.layer4(x)
 
-        # Image-level head (from layer4, 7x7)
+        # Image-level head
         pooled = F.adaptive_avg_pool2d(features, 1).view(features.size(0), -1)
         logits = self.logits(pooled)
 
-        # Patch-level head (from layer2, 28x28): safely pool down to 16x16
-        patch_features = F.adaptive_avg_pool2d(l2_out, (self.patches_per_side, self.patches_per_side))
+        # Patch-level head: pool to patches_per_side x patches_per_side (16x16)
+        patch_features = F.adaptive_avg_pool2d(features, (self.patches_per_side, self.patches_per_side))
         patch_scores = self.patch_head(patch_features).view(features.size(0), self.num_patches)
 
         if self.mode == "image":
