@@ -171,13 +171,16 @@ class DINOPatchGuard(nn.Module):
             dropout=0.2
         )
 
-        # Image classification linear head from top-k patch scores
-        self.image_head = nn.Linear(3, 2)
+        # Image classification linear head from pooled patch embeddings
+        self.image_head = nn.Linear(embed_dim, 2)
 
-        # Freeze DINOv2 feature extractor backbone if pretrained to preserve foundation representations
+        # In the original PatchGuard, the backbone is fine-tuned for adversarial robustness.
+        # We freeze only the base patch embedding and positional embeddings to preserve low-level tokenization.
         if pretrained:
-            for param in self.feature_extractor.parameters():
+            for param in self.feature_extractor.pretrained_model.patch_embed.parameters():
                 param.requires_grad = False
+            if hasattr(self.feature_extractor.pretrained_model, 'pos_embed'):
+                self.feature_extractor.pretrained_model.pos_embed.requires_grad = False
 
     def set_mode(self, mode: str):
         assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
@@ -187,9 +190,11 @@ class DINOPatchGuard(nn.Module):
         embeddings, attn_weights = self.feature_extractor(x, use_reg)
         patch_scores = self.discriminator(embeddings)
 
-        # Image-level calibration: extract top-3 anomaly patches
-        topk_vals, _ = torch.topk(patch_scores, k=min(3, patch_scores.size(1)), dim=1)
-        logits = self.image_head(topk_vals)
+        # Image-level calibration: Attention Pooling using patch scores
+        # Smoothly concentrates the image head on anomalous patches instead of diluting via GAP
+        patch_probs = torch.sigmoid(patch_scores).unsqueeze(-1)
+        pooled_embeddings = (embeddings * patch_probs).sum(dim=1) / (patch_probs.sum(dim=1) + 1e-6)
+        logits = self.image_head(pooled_embeddings)
 
         if self.mode == "image":
             return logits
