@@ -11,11 +11,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "${ROOT}/logs/slurm"
 # Branch the job must run on. Hardcoded: all runs must use the loss/eval fix branch.
 EXPECT_BRANCH="fix/loss-eval"
-# Refuse to submit from the wrong branch (catch the mistake before the job queues).
+# Ensure the working tree is on EXPECT_BRANCH, switching to it if needed.
 CUR_BRANCH="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)"
 if [ "${CUR_BRANCH}" != "${EXPECT_BRANCH}" ]; then
-    echo "ERROR: on branch '${CUR_BRANCH}', must submit from '${EXPECT_BRANCH}'. Run: git checkout ${EXPECT_BRANCH}" >&2
-    exit 1
+    # A switch with uncommitted changes would be unsafe (silent carry-over / abort), so refuse.
+    if [ -n "$(git -C "${ROOT}" status --porcelain)" ]; then
+        echo "ERROR: on branch '${CUR_BRANCH}' with uncommitted changes; cannot switch to '${EXPECT_BRANCH}'." >&2
+        echo "       Commit or stash first, then re-run." >&2
+        exit 1
+    fi
+    echo "[submit.sh] switching branch '${CUR_BRANCH}' -> '${EXPECT_BRANCH}'"
+    git -C "${ROOT}" checkout "${EXPECT_BRANCH}"
 fi
 SCRIPT=$(cat <<EOF
 #!/bin/bash
