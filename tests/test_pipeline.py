@@ -19,7 +19,7 @@ from datasets.pseudo_anomaly import AnomalyGenerator
 from models.wideresnet import build_wrn_model, build_ramp_model
 from models.dino_patchguard import build_dino_model
 from models.model_wrapper import get_model, ExpertWrapper
-from training.losses import UnifiedLoss, trades_loss, SmoothCrossEntropyLoss
+from training.losses import UnifiedLoss, trades_loss, SmoothCrossEntropyLoss, ramp_loss
 from training.train_adversarial import get_parameter_groups
 from attacks.attack_suite import (
     PatchAttackLoss,
@@ -338,6 +338,46 @@ def test_fixes_regression():
     print("  -> Fix regressions PASSED.")
 
 
+def test_dino_ramp_loss():
+    print("Testing DINO-RAMP Loss Components (Multi-Norm APGD/PGD, Max-Loss, Robust KL, Logit Pairing)...")
+    dino_wrapper = get_model(model_name="dino", training_type="ramp", mode="both", image_size=224, pretrained=False, device="cpu")
+    assert dino_wrapper.model_name == "DINO-RAMP", f"Expected model_name 'DINO-RAMP', got '{dino_wrapper.model_name}'"
+
+    x_natural = torch.clamp(torch.randn(2, 3, 224, 224), 0.0, 1.0)
+    y = torch.tensor([0, 1])
+    masks = torch.zeros(2, 256)
+    masks[1, :10] = 1.0
+
+    total_loss, metrics = ramp_loss(
+        model=dino_wrapper,
+        x_natural=x_natural,
+        y=y,
+        masks=masks,
+        source_norm="linf",
+        target_norm="l1",
+        epsilon_source=8.0 / 255.0,
+        epsilon_target=255.0,
+        step_train=2,
+        beta=6.0,
+        lambda_lp=1.5,
+        inner_obj="ce",
+        attack_method="pgd",
+        label_smoothing=0.1,
+        pos_weight=3.0,
+        mode="both",
+        use_reg=True,
+        reg_alpha=1.0,
+        reg_type="kl_uniform",
+    )
+    assert total_loss.item() > 0, "RAMP loss must be positive"
+    assert "loss_total" in metrics and "lp_loss" in metrics and "robust_loss" in metrics
+    total_loss.backward()
+    grad_found = any(p.grad is not None for p in dino_wrapper.parameters())
+    assert grad_found, "Gradient must flow through RAMP loss to DINO parameters"
+    print("  -> DINO-RAMP Loss & Multi-Task Pairing PASSED.")
+
+
+
 if __name__ == "__main__":
     print("\n=======================================================")
     print("RUNNING REFACTORED PIPELINE VERIFICATION TESTS")
@@ -350,6 +390,7 @@ if __name__ == "__main__":
     test_attacks()
     test_game_theory_minimax_solver()
     test_fixes_regression()
+    test_dino_ramp_loss()
     print("\n=======================================================")
     print("ALL VERIFICATION TESTS PASSED SUCCESSFULLY!")
     print("=======================================================\n")

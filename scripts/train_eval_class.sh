@@ -18,7 +18,8 @@ fi
 CLS="${1:?usage: $0 <CLASS> [EPOCHS]}"
 EPOCHS="${2:-300}"
 DATASET="${DATASET:-visa}"
-RUN_NAME="${RUN_NAME:-dino_trades}"
+TRAINING_MODE="${TRAINING_MODE:-trades}"
+RUN_NAME="${RUN_NAME:-dino_${TRAINING_MODE}}"
 WHICH="${WHICH:-ema}"
 [ "${SKIP_EXISTING:-0}" = "1" ] && export EXTRA_ARGS="${EXTRA_ARGS:-} --skip_existing"
 
@@ -26,10 +27,10 @@ WHICH="${WHICH:-ema}"
 LOGDIR="logs/${RUN_NAME}"
 mkdir -p "${LOGDIR}"
 
-echo "#### [${CLS}] train -> clean eval -> adv PGD-1000  (run_name=${RUN_NAME}, which=${WHICH}) ####"
+echo "#### [${CLS}] train -> clean eval -> adv PGD-1000  (run_name=${RUN_NAME}, mode=${TRAINING_MODE}, which=${WHICH}) ####"
 
 echo ">>> [1/3] train ${CLS}"
-RUN_NAME="${RUN_NAME}" DATASET="${DATASET}" ./scripts/train_dino_class.sh "${CLS}" "${EPOCHS}"
+RUN_NAME="${RUN_NAME}" DATASET="${DATASET}" TRAINING_MODE="${TRAINING_MODE}" ./scripts/train_dino_class.sh "${CLS}" "${EPOCHS}"
 
 echo ">>> [2/3] clean eval ${CLS}"
 python3 -u run_eval_clean.py --model_name dino --dataset "${DATASET}" --classes "${CLS}" \

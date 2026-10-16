@@ -284,7 +284,7 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
             pretrained=pretrained,
             device=device
         )
-        display_name = "DINO"
+        display_name = "DINO-RAMP" if training_type == "ramp" else "DINO"
 
     elif model_name == "cait":
         raise NotImplementedError("CaiT model architecture is not yet implemented.")

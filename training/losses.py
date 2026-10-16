@@ -31,7 +31,7 @@ import torch.nn.functional as F
 
 from configs.default_config import DEFAULT_CONFIG
 from attacks.attack_utils import project_linf as _project_linf
-from attacks.attack_suite import attack_objective, generate_pgd_adversarial
+from attacks.attack_suite import attack_objective, generate_pgd_adversarial, generate_apgd_adversarial
 
 
 class SmoothCrossEntropyLoss(nn.Module):
@@ -108,7 +108,10 @@ def robust_terms(logits_ref, scores_ref, logits_adv, scores_adv, top_k: int):
                                 reduction="batchmean")
     if scores_ref is not None and scores_adv is not None:
         terms["patch"] = bernoulli_kl_logits(scores_ref, scores_adv).mean()
-        terms["score"] = bernoulli_kl_logits(topk_score(scores_ref, top_k), topk_score(scores_adv, top_k)).mean()
+        # Top-k aggregate score KL + Top-k worst patch KL (prevents 256-patch dilution)
+        score_kl = bernoulli_kl_logits(topk_score(scores_ref, top_k), topk_score(scores_adv, top_k)).mean()
+        patch_kl_topk = bernoulli_kl_logits(scores_ref, scores_adv).topk(min(top_k, scores_ref.size(1)), dim=1).values.mean()
+        terms["score"] = score_kl + patch_kl_topk
     return terms
 
 
@@ -156,8 +159,9 @@ def trades_loss(model: nn.Module,
     """Multi-task TRADES loss (see module docstring). Returns (loss, metrics)."""
     criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
     criterion_patch_bce = PatchAnomalyLoss(pos_weight=pos_weight)
-    if inner_obj not in ("kl", "threat", "kl+threat"):
-        raise ValueError(f"Unknown inner_obj '{inner_obj}'")
+    valid_objs = ("kl", "threat", "kl+threat", "detection", "kl+detection")
+    if inner_obj not in valid_objs:
+        raise ValueError(f"Unknown inner_obj '{inner_obj}', valid are: {valid_objs}")
 
     was_training = model.training
     model.train()
@@ -177,20 +181,35 @@ def trades_loss(model: nn.Module,
                 out = model(x_adv.float())
                 la, sa = _unpack_outputs(out, mode)
                 kl = None
-                if inner_obj in ("kl", "kl+threat"):
+                if inner_obj in ("kl", "kl+threat", "kl+detection"):
                     kl = weighted_robust(robust_terms(ref_logits, ref_scores, la, sa, top_k),
                                          lambda_img, lambda_patch, lambda_score)
-                thr = None
-                if inner_obj in ("threat", "kl+threat"):
-                    thr = attack_objective(out, y, masks, "detection+flip", mode, top_k).sum()
+                thr_det = None
+                thr_flip = None
+                if inner_obj in ("detection", "kl+detection"):
+                    thr_det = attack_objective(out, y, masks, "detection", mode, top_k).sum()
+                elif inner_obj in ("threat", "kl+threat"):
+                    thr_det = attack_objective(out, y, masks, "detection", mode, top_k).sum()
+                    thr_flip = attack_objective(out, y, masks, "flip", mode, top_k).sum()
+
             if inner_obj == "kl":
                 grad, = torch.autograd.grad(kl, x_adv)
-            elif inner_obj == "threat":
-                grad, = torch.autograd.grad(thr, x_adv)
-            else:
+            elif inner_obj == "detection":
+                grad, = torch.autograd.grad(thr_det, x_adv)
+            elif inner_obj == "kl+detection":
                 g_kl, = torch.autograd.grad(kl, x_adv, retain_graph=True)
-                g_thr, = torch.autograd.grad(thr, x_adv)
-                grad = _per_sample_l1_normalize(g_kl) + _per_sample_l1_normalize(g_thr)
+                g_det, = torch.autograd.grad(thr_det, x_adv)
+                grad = _per_sample_l1_normalize(g_kl) + _per_sample_l1_normalize(g_det)
+            elif inner_obj == "threat":
+                g_det, = torch.autograd.grad(thr_det, x_adv, retain_graph=True)
+                g_flip, = torch.autograd.grad(thr_flip, x_adv)
+                grad = _per_sample_l1_normalize(g_det) + _per_sample_l1_normalize(g_flip)
+            else:  # "kl+threat"
+                g_kl, = torch.autograd.grad(kl, x_adv, retain_graph=True)
+                g_det, = torch.autograd.grad(thr_det, x_adv, retain_graph=True)
+                g_flip, = torch.autograd.grad(thr_flip, x_adv)
+                grad = _per_sample_l1_normalize(g_kl) + 0.5 * _per_sample_l1_normalize(g_det) + 0.5 * _per_sample_l1_normalize(g_flip)
+
             x_adv = _project_linf(x_adv.detach() + step_size * torch.sign(grad.detach()), x_orig, epsilon).detach()
 
     track_bn_stats(model, True)
@@ -263,7 +282,9 @@ def inner_gradient_diagnostics(model: nn.Module, x: torch.Tensor, y, masks, epsi
     out = model(xa)
     la, sa = _unpack_outputs(out, mode)
     terms = robust_terms(ref_l, ref_s, la, sa, top_k)
-    terms["threat"] = attack_objective(out, y, masks, "detection+flip", mode, top_k).sum()
+    terms["detection"] = attack_objective(out, y, masks, "detection", mode, top_k).sum()
+    terms["flip"] = attack_objective(out, y, masks, "flip", mode, top_k).sum()
+    terms["threat"] = terms["detection"] + terms["flip"]
     res = {}
     keys = list(terms)
     for i, k in enumerate(keys):
@@ -331,3 +352,156 @@ class UnifiedLoss(nn.Module):
         if patch_scores is not None and patch_masks is not None:
             loss = loss + self.alpha_patch * self.patch_loss_fn(patch_scores, patch_masks)
         return loss
+
+
+def ramp_loss(model: nn.Module,
+              x_natural: torch.Tensor,
+              y: Optional[torch.Tensor] = None,
+              masks: Optional[torch.Tensor] = None,
+              source_norm: str = "linf",
+              target_norm: str = "l1",
+              epsilon_source: float = 8.0 / 255.0,
+              epsilon_target: float = 255.0,
+              step_train: int = DEFAULT_CONFIG["step_train"],
+              beta: float = 6.0,
+              lambda_lp: float = 1.5,
+              inner_obj: str = "ce",
+              attack_method: str = "pgd",
+              label_smoothing: float = DEFAULT_CONFIG["ls"],
+              pos_weight: float = DEFAULT_CONFIG["pos_weight"],
+              mode: str = DEFAULT_CONFIG["mode"],
+              use_reg: bool = DEFAULT_CONFIG["use_attention_reg"],
+              reg_alpha: float = DEFAULT_CONFIG["reg_alpha"],
+              reg_type: str = DEFAULT_CONFIG["reg_type"],
+              lambda_img: float = 1.0,
+              lambda_patch: float = 1.0,
+              lambda_score: float = 1.0,
+              img_clean_weight: float = DEFAULT_CONFIG["img_clean_weight"],
+              top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> Tuple[torch.Tensor, dict]:
+    """
+    Multi-Task RAMP Loss (Jiang & Singh, NeurIPS 2023) adapted for dense anomaly detection:
+
+        L = L_natural + beta * L_robust(x_best, x) + lambda_lp * L_LP(x_target, x_source) + alpha * R_attn
+
+    1. Inner multi-norm generation: computes adversarial attacks under source_norm (e.g. Linf)
+       and target_norm (e.g. L1).
+    2. Worst-case selection (max strategy): selects x_best = argmax_{p} L_indiv(x_p) per sample.
+    3. Natural loss: clean image CE + patch BCE.
+    4. Robust loss: TRADES KL on worst-case x_best (image KL + Bernoulli patch KL).
+    5. Logit pairing: aligns target norm logits with source norm predictions on source-correct samples.
+    6. Attention regularization: caches attention maps on clean forward for ViT backbones (DINO).
+    """
+    criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
+    criterion_patch_bce = PatchAnomalyLoss(pos_weight=pos_weight)
+
+    # ─── Inner Adversarial Generation (Source & Target Norms) ───
+    if step_train > 0:
+        if attack_method.lower() == "apgd":
+            x_adv_s = generate_apgd_adversarial(
+                model, x_natural, y, masks, epsilon=epsilon_source, n_iter=step_train,
+                norm=source_norm, mode=mode, objective=inner_obj, top_k=top_k
+            )
+            x_adv_t = generate_apgd_adversarial(
+                model, x_natural, y, masks, epsilon=epsilon_target, n_iter=step_train,
+                norm=target_norm, mode=mode, objective=inner_obj, top_k=top_k
+            )
+        else:
+            x_adv_s = generate_pgd_adversarial(
+                model, x_natural, y, masks, epsilon=epsilon_source, steps=step_train,
+                norm=source_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=True
+            )
+            x_adv_t = generate_pgd_adversarial(
+                model, x_natural, y, masks, epsilon=epsilon_target, steps=step_train,
+                norm=target_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=True
+            )
+    else:
+        x_adv_s = x_natural.clone()
+        x_adv_t = x_natural.clone()
+
+    # ─── Worst-Case Perturbation Selection (Max-Loss Strategy) ───
+    with torch.no_grad():
+        loss_s = attack_objective(model(x_adv_s), y, masks, objective=inner_obj, mode=mode, top_k=top_k)
+        loss_t = attack_objective(model(x_adv_t), y, masks, objective=inner_obj, mode=mode, top_k=top_k)
+        use_target = (loss_t >= loss_s).view(-1, 1, 1, 1)
+        x_adv_best = torch.where(use_target, x_adv_t, x_adv_s)
+
+    # ─── Clean Forward & Attention Regularization ───
+    supports_reg = hasattr(model, "get_attention_regularization_loss") and getattr(model, "supports_attention_reg", True)
+    use_reg = bool(use_reg and supports_reg)
+    logits_clean, scores_clean = _unpack_outputs(model(x_natural, use_reg=True) if use_reg else model(x_natural), mode)
+    reg_loss = None
+    if use_reg:
+        reg_loss = model.get_attention_regularization_loss(reg_type=reg_type)
+        if not (isinstance(reg_loss, torch.Tensor) and reg_loss.requires_grad):
+            raise RuntimeError("Attention regularizer is enabled but produced no gradient")
+
+    # Natural / Clean Supervised Loss
+    head_ce = criterion_ce(logits_clean.float(), y) if (logits_clean is not None and y is not None) else None
+    patch_bce = criterion_patch_bce(scores_clean, masks) if (scores_clean is not None and masks is not None) else None
+    loss_clean = 0.0
+    if head_ce is not None and img_clean_weight:
+        loss_clean = loss_clean + img_clean_weight * head_ce
+    if patch_bce is not None:
+        loss_clean = loss_clean + patch_bce
+
+    # ─── Robust Loss (TRADES-style on Worst-Case Perturbation) ───
+    logits_best, scores_best = _unpack_outputs(model(x_adv_best), mode)
+    terms_rob = robust_terms(logits_clean, scores_clean, logits_best, scores_best, top_k)
+    loss_robust = weighted_robust(terms_rob, lambda_img, lambda_patch, lambda_score)
+
+    # ─── Multi-Task Logit Pairing Loss on Source-Correct Samples ───
+    logits_s, scores_s = _unpack_outputs(model(x_adv_s), mode)
+    logits_t, scores_t = _unpack_outputs(model(x_adv_t), mode)
+
+    loss_lp = 0.0
+    lp_img = 0.0
+    lp_patch = 0.0
+    n_correct = 0
+
+    if logits_s is not None and y is not None:
+        source_correct = (logits_s.argmax(dim=-1) == y).detach()
+        n_correct = int(source_correct.sum().item())
+    else:
+        source_correct = torch.ones(x_natural.size(0), dtype=torch.bool, device=x_natural.device)
+        n_correct = x_natural.size(0)
+
+    if n_correct > 0:
+        if logits_s is not None and logits_t is not None and lambda_img > 0:
+            s_sel = logits_s[source_correct].float()
+            t_sel = logits_t[source_correct].float()
+            # PyTorch KLDivLoss: input=log_prob, target=prob -> D_KL(source || target)
+            lp_img = F.kl_div(F.log_softmax(t_sel + 1e-12, dim=-1),
+                              F.softmax(s_sel.detach(), dim=-1),
+                              reduction="batchmean")
+            loss_lp = loss_lp + lambda_img * lp_img
+        if scores_s is not None and scores_t is not None and lambda_patch > 0:
+            ps_sel = scores_s[source_correct].float()
+            pt_sel = scores_t[source_correct].float()
+            lp_patch = bernoulli_kl_logits(ps_sel.detach(), pt_sel).mean()
+            loss_lp = loss_lp + lambda_patch * lp_patch
+
+    # ─── Total RAMP Objective ───
+    loss_total = loss_clean + beta * loss_robust
+    if isinstance(loss_lp, torch.Tensor) and lambda_lp > 0:
+        loss_total = loss_total + lambda_lp * loss_lp
+    if reg_loss is not None:
+        loss_total = loss_total + reg_alpha * reg_loss
+
+    f = lambda v: float(v.item()) if isinstance(v, torch.Tensor) else float(v)  # noqa: E731
+    metrics = {
+        "loss_total": f(loss_total),
+        "clean_loss": f(loss_clean),
+        "robust_loss": f(loss_robust),
+        "lp_loss": f(loss_lp) if isinstance(loss_lp, torch.Tensor) else float(loss_lp),
+        "reg_loss": f(reg_loss) if reg_loss is not None else 0.0,
+        "head_ce": f(head_ce) if head_ce is not None else 0.0,
+        "patch_bce": f(patch_bce) if patch_bce is not None else 0.0,
+        "robust_img": f(terms_rob.get("img", 0.0)),
+        "robust_patch": f(terms_rob.get("patch", 0.0)),
+        "robust_score": f(terms_rob.get("score", 0.0)),
+        "lp_img": f(lp_img) if isinstance(lp_img, torch.Tensor) else float(lp_img),
+        "lp_patch": f(lp_patch) if isinstance(lp_patch, torch.Tensor) else float(lp_patch),
+        "n_source_correct": n_correct,
+    }
+    return loss_total, metrics
+

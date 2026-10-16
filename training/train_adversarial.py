@@ -26,7 +26,7 @@ from datasets.pseudo_anomaly import make_anomaly_generator
 from datasets.aux_normals import AuxNormalPool
 from models.model_wrapper import get_model
 from attacks.attack_suite import generate_pgd_adversarial
-from training.losses import UnifiedLoss, trades_loss, patchguard_loss, inner_gradient_diagnostics
+from training.losses import UnifiedLoss, trades_loss, patchguard_loss, inner_gradient_diagnostics, ramp_loss
 from utils import cleanup_gpu
 
 
@@ -89,7 +89,10 @@ def _patch_labels(masks, patch_size, rule):
 
 
 def _trades_kwargs(cfg, beta, epsilon_train, step_train, adv_train):
-    return dict(step_size=2.0 / 255.0, epsilon=epsilon_train,
+    ss = cfg.get("step_size")
+    if ss is None or abs(ss - 2.0 / 255.0) < 1e-6:
+        ss = (2.5 * epsilon_train / step_train) if (step_train and step_train > 10) else (2.0 / 255.0)
+    return dict(step_size=ss, epsilon=epsilon_train,
                 perturb_steps=step_train if adv_train else 0, beta=beta if adv_train else 0.0,
                 label_smoothing=cfg["ls"], pos_weight=cfg["pos_weight"], mode=cfg["mode"],
                 use_reg=cfg["use_attention_reg"], reg_alpha=cfg["reg_alpha"], reg_type=cfg["reg_type"],
@@ -99,9 +102,23 @@ def _trades_kwargs(cfg, beta, epsilon_train, step_train, adv_train):
                 top_k=cfg["top_k_patch"])
 
 
+def _ramp_kwargs(cfg, beta):
+    return dict(source_norm=cfg["ramp_source_norm"], target_norm=cfg["ramp_target_norm"],
+                epsilon_source=cfg["ramp_eps_source"], epsilon_target=cfg["ramp_eps_target"],
+                step_train=cfg["step_train"] if cfg["adv_train"] else 0,
+                beta=beta if cfg["adv_train"] else 0.0,
+                lambda_lp=cfg["ramp_lbd"] if cfg["adv_train"] else 0.0,
+                inner_obj=cfg["ramp_inner_obj"],
+                attack_method=cfg["ramp_attack"],
+                label_smoothing=cfg["ls"], pos_weight=cfg["pos_weight"], mode=cfg["mode"],
+                use_reg=cfg["use_attention_reg"], reg_alpha=cfg["reg_alpha"], reg_type=cfg["reg_type"],
+                lambda_img=cfg["lambda_img"], lambda_patch=cfg["lambda_patch"], lambda_score=cfg["lambda_score"],
+                img_clean_weight=cfg["img_clean_weight"], top_k=cfg["top_k_patch"])
+
+
 def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer, cfg, beta,
                 device, step, scaler, use_amp, amp_dtype):
-    """One epoch for training_mode in {'trades', 'patchguard'}: half normal, half pseudo-anomalous loss."""
+    """One epoch for training_mode in {'trades', 'patchguard', 'ramp'}: half normal, half pseudo-anomalous loss."""
     model.train()
     use_scaler = scaler is not None and scaler.is_enabled()
     patch_size, mode = cfg["patch_size"], cfg["training_mode"]
@@ -136,6 +153,8 @@ def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer
                 if mode == "trades":
                     loss, met = trades_loss(model, x, y, m, **_trades_kwargs(cfg, beta, cfg["epsilon_train"],
                                                                              cfg["step_train"], cfg["adv_train"]))
+                elif mode == "ramp":
+                    loss, met = ramp_loss(model, x, y, m, **_ramp_kwargs(cfg, beta))
                 else:
                     loss, met = patchguard_loss(model, x, m, epsilon=cfg["epsilon_train"], steps=cfg["step_train"],
                                                 adv_train=cfg["adv_train"], use_reg=cfg["use_attention_reg"],
@@ -220,7 +239,10 @@ def run_adversarial_training(config: dict):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    beta = get_class_beta(cfg["dataset"], cfg["class_name"], cfg["beta"], adaptive=cfg["class_adaptive_beta"])
+    raw_beta = cfg["ramp_beta"] if (cfg["training_mode"] == "ramp" and "beta" not in config) else cfg["beta"]
+    if cfg["training_mode"] == "ramp":
+        cfg["training_type"] = "ramp"
+    beta = get_class_beta(cfg["dataset"], cfg["class_name"], raw_beta, adaptive=cfg["class_adaptive_beta"])
     run_dir = _run_dir(cfg)
     os.makedirs(run_dir, exist_ok=True)
     done_marker = os.path.join(run_dir, "DONE")
@@ -289,7 +311,7 @@ def run_adversarial_training(config: dict):
         with open(metrics_path, "a") as fh:
             fh.write(json.dumps(ep) + "\n")
         if epoch == 1 or epoch % 10 == 0 or epoch == cfg["epochs"]:
-            keys = ("loss_total", "head_ce", "patch_bce", "robust_img", "robust_patch", "robust_score", "reg_loss")
+            keys = ("loss_total", "head_ce", "patch_bce", "robust_img", "robust_patch", "robust_score", "lp_loss", "reg_loss")
             msg = " ".join(f"{k}={ep[k]:.4f}" for k in keys if k in ep)
             collapse = ""
             if ep.get("anom/adv_maxlogit_std", 1.0) < 0.05 or ep.get("anom/img_kl_gap_to_uniform", 1.0) < 0.02:

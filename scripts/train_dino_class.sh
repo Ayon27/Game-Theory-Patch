@@ -21,17 +21,35 @@ BATCH_SIZE="${3:-32}"
 LR="${4:-0.00004}"
 BETA="${5:-2.0}"
 DATASET="${DATASET:-visa}"
-RUN_NAME="${RUN_NAME:-dino_trades}"
+TRAINING_MODE="${TRAINING_MODE:-trades}"
+RUN_NAME="${RUN_NAME:-dino_${TRAINING_MODE}}"
+STEP_TRAIN="${STEP_TRAIN:-50}"
 LOGDIR="logs/${RUN_NAME}"
 mkdir -p "${LOGDIR}"
 LOG="${LOGDIR}/train_${DATASET}_${CLASS_NAME}_$(date +%Y%m%d_%H%M%S).log"
 
-echo ">>> Training ${CLASS_NAME} -> checkpoints/runs/${RUN_NAME}/${DATASET}_${CLASS_NAME} (log: ${LOG})"
-python3 -u run_adv_training.py \
-    --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
-    --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" --beta "${BETA}" \
-    --optimizer adamw --training_mode trades \
-    --inner_obj kl+threat --lambda_img 0.25 --lambda_patch 1.0 --lambda_score 1.0 \
-    --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
-    --ema --anomaly_gen fgaware --top_k_patch 5 \
-    --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"
+echo ">>> Training ${CLASS_NAME} (mode=${TRAINING_MODE}, epochs=${EPOCHS}, steps=${STEP_TRAIN}) -> checkpoints/runs/${RUN_NAME}/${DATASET}_${CLASS_NAME} (log: ${LOG})"
+
+if [ "${TRAINING_MODE}" = "ramp" ]; then
+    python3 -u run_adv_training.py \
+        --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
+        --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" \
+        --optimizer adamw --training_mode ramp \
+        --step_train "${STEP_TRAIN}" \
+        --ramp_beta "${RAMP_BETA:-6.0}" --ramp_lbd "${RAMP_LBD:-1.5}" \
+        --ramp_source_norm "${RAMP_SOURCE_NORM:-linf}" --ramp_target_norm "${RAMP_TARGET_NORM:-l1}" \
+        --ramp_inner_obj "${RAMP_INNER_OBJ:-ce}" --ramp_attack "${RAMP_ATTACK:-pgd}" \
+        --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
+        --ema --anomaly_gen fgaware --top_k_patch 5 \
+        --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"
+else
+    python3 -u run_adv_training.py \
+        --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
+        --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" --beta "${BETA}" \
+        --optimizer adamw --training_mode trades \
+        --step_train "${STEP_TRAIN}" \
+        --inner_obj "${INNER_OBJ:-kl+threat}" --lambda_img "${LAMBDA_IMG:-0.25}" --lambda_patch "${LAMBDA_PATCH:-1.0}" --lambda_score "${LAMBDA_SCORE:-5.0}" \
+        --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
+        --ema --anomaly_gen fgaware --top_k_patch 5 \
+        --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"
+fi

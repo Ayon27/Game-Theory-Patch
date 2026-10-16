@@ -27,12 +27,12 @@ SCRIPT=$(cat <<EOF
 #!/bin/bash
 #SBATCH -c 10
 #SBATCH --mem=32G
-#SBATCH -p ${PARTITION:-uri-gpu}
+#SBATCH -p ${PARTITION:-uri-gpu,gpu}
 #SBATCH -G 1
 #SBATCH -t ${HOURS}:00:00
 #SBATCH --job-name=${NAME}
 cd ${ROOT}
-$(for v in RUN_NAME DATASET WHICH EPOCHS CLASSES SKIP_EXISTING EXTRA_ARGS PARTITION; do
+$(for v in RUN_NAME DATASET WHICH EPOCHS CLASSES SKIP_EXISTING EXTRA_ARGS PARTITION TRAINING_MODE STEP_TRAIN; do
     [ -n "${!v+x}" ] && printf 'export %s=%q\n' "$v" "${!v}"
   done)
 # Fail loudly if the working tree is not on the branch this job was submitted from.

@@ -126,6 +126,17 @@ DEFAULT_CONFIG = {
     "aux_fraction": 0.0,                   # Fraction of each normal batch drawn from aux data
     "wrn_normalize": True,                 # ImageNet mean/std normalization inside pretrained WRN
     "wrn_trainable_from": "layer3",        # First trainable WRN stage ('layer1'..'layer4', 'all')
+
+    # ─── Multi-norm RAMP loss (training/losses.py) ───
+    "ramp_source_norm": "linf",            # RAMP source attack norm
+    "ramp_target_norm": "l1",              # RAMP target attack norm
+    "ramp_eps_source": 8.0 / 255.0,        # RAMP source epsilon budget (8/255)
+    "ramp_eps_target": 255.0,              # RAMP target epsilon budget (255.0 on 224x224)
+    "ramp_lbd": 1.5,                       # RAMP logit-pairing loss weight (lambda)
+    "ramp_beta": 6.0,                      # RAMP robust TRADES loss weight (beta)
+    "ramp_inner_obj": "ce",                # RAMP inner attack objective ('ce', 'threat', 'detection+flip')
+    "ramp_attack": "pgd",                  # Attack method during training ('pgd' or 'apgd')
+    "ramp_gp": False,                      # Enable Gradient Projection parameter merging (optional)
 }
 
 
@@ -167,9 +178,9 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--patch_size", type=int, default=D["patch_size"], help="Patch size in pixels.")
     parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
 
-    # Adversarial Training (DM-Improves-AT & PGD-AT)
-    parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at", "patchguard"],
-                        help="'trades' (ours), 'pgd_at', or 'patchguard' (baseline recipe B2/B3).")
+    # Adversarial Training (DM-Improves-AT & PGD-AT & RAMP)
+    parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at", "patchguard", "ramp"],
+                        help="'trades' (ours), 'pgd_at', 'patchguard' (baseline recipe B2/B3), or 'ramp'.")
     parser.add_argument("--epochs", type=int, default=D["epochs"], help="Total training epochs.")
     parser.add_argument("--lr", type=float, default=D["lr"], help="Learning rate.")
     parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
@@ -213,7 +224,9 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--reg_on_adv", action=argparse.BooleanOptionalAction, default=D["reg_on_adv"])
 
     # Multi-task TRADES loss
-    parser.add_argument("--inner_obj", type=str, default=D["inner_obj"], choices=["kl", "threat", "kl+threat"])
+    parser.add_argument("--inner_obj", type=str, default=D["inner_obj"],
+                        choices=["kl", "threat", "kl+threat", "detection", "kl+detection"],
+                        help="Inner attack objective for TRADES")
     parser.add_argument("--lambda_img", type=float, default=D["lambda_img"])
     parser.add_argument("--lambda_patch", type=float, default=D["lambda_patch"])
     parser.add_argument("--lambda_score", type=float, default=D["lambda_score"])
@@ -228,6 +241,17 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--keep_epoch_ckpts", action=argparse.BooleanOptionalAction, default=D["keep_epoch_ckpts"])
     parser.add_argument("--max_train_batches", type=int, default=D["max_train_batches"])
     parser.add_argument("--anomaly_gen", type=str, default=D["anomaly_gen"], choices=["fgaware", "legacy"])
+
+    # RAMP Arguments
+    parser.add_argument("--ramp_source_norm", type=str, default=D["ramp_source_norm"], help="RAMP source attack norm.")
+    parser.add_argument("--ramp_target_norm", type=str, default=D["ramp_target_norm"], help="RAMP target attack norm.")
+    parser.add_argument("--ramp_eps_source", type=float, default=D["ramp_eps_source"], help="RAMP source epsilon budget.")
+    parser.add_argument("--ramp_eps_target", type=float, default=D["ramp_eps_target"], help="RAMP target epsilon budget.")
+    parser.add_argument("--ramp_lbd", type=float, default=D["ramp_lbd"], help="RAMP logit pairing loss weight.")
+    parser.add_argument("--ramp_beta", type=float, default=D["ramp_beta"], help="RAMP robust loss weight.")
+    parser.add_argument("--ramp_inner_obj", type=str, default=D["ramp_inner_obj"], help="RAMP inner attack objective.")
+    parser.add_argument("--ramp_attack", type=str, default=D["ramp_attack"], choices=["pgd", "apgd"], help="RAMP attack method.")
+    parser.add_argument("--ramp_gp", action=argparse.BooleanOptionalAction, default=D["ramp_gp"], help="Enable RAMP Gradient Projection.")
     parser.add_argument("--patch_label_rule", type=str, default=D["patch_label_rule"], choices=["any", "frac"])
     parser.add_argument("--aux_data_path", type=str, default=D["aux_data_path"])
     parser.add_argument("--aux_fraction", type=float, default=D["aux_fraction"])
