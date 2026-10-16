@@ -55,7 +55,13 @@ def run_evaluation(args):
     logger.info("=" * 78)
 
     save_dir = os.path.join(checkpoint_dir, model_name)
-    eval_checkpoints = ["wa", "last"] if checkpoint_type == "both" else [checkpoint_type]
+    run_name = getattr(args, "run_name", None)
+    # New run-directory layout (checkpoints/runs/<run_name>/<dataset>_<cls>/<which>.pth)
+    # takes precedence over the legacy flat path when --run_name is given.
+    if run_name:
+        eval_checkpoints = [getattr(args, "which", "ema")]
+    else:
+        eval_checkpoints = ["wa", "last"] if checkpoint_type == "both" else [checkpoint_type]
 
     results: Dict[str, Any] = {
         "dataset": dataset_name, "model_name": model_name,
@@ -82,14 +88,24 @@ def run_evaluation(args):
             continue
 
         for ck in eval_checkpoints:
-            ckpt_path = os.path.join(save_dir, f"{dataset_name}_{cls}_{ck}.pth")
-            if not os.path.exists(ckpt_path):
-                alt1 = os.path.join(checkpoint_dir, training_type, model_name, f"{dataset_name}_{cls}_{ck}.pth")
-                if os.path.exists(alt1):
-                    ckpt_path = alt1
-                else:
+            if run_name:
+                run_dir = os.path.join(checkpoint_dir, "runs", run_name, f"{dataset_name}_{cls}")
+                ckpt_path = os.path.join(run_dir, f"{ck}.pth")
+                if not os.path.exists(os.path.join(run_dir, "DONE")):
+                    logger.warning(f"  No DONE marker in {run_dir} (unfinished). Skipping.")
+                    continue
+                if not os.path.exists(ckpt_path):
                     logger.warning(f"  Checkpoint not found: {ckpt_path}. Skipping '{ck}'.")
                     continue
+            else:
+                ckpt_path = os.path.join(save_dir, f"{dataset_name}_{cls}_{ck}.pth")
+                if not os.path.exists(ckpt_path):
+                    alt1 = os.path.join(checkpoint_dir, training_type, model_name, f"{dataset_name}_{cls}_{ck}.pth")
+                    if os.path.exists(alt1):
+                        ckpt_path = alt1
+                    else:
+                        logger.warning(f"  Checkpoint not found: {ckpt_path}. Skipping '{ck}'.")
+                        continue
 
             try:
                 model = get_model(
@@ -162,7 +178,11 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate Clean Accuracy and AUROC for Trained Defense Models")
     parser = add_common_cli_arguments(parser)
     parser.add_argument("--checkpoint_type", type=str, default="last", choices=["last", "wa", "both"],
-                        help="Checkpoint variant to evaluate ('last' is standard; 'wa' and 'both' for legacy).")
+                        help="Legacy flat-path checkpoint variant (ignored when --run_name is set).")
+    # --run_name is already provided by add_common_cli_arguments; only --which is new here.
+    # With --run_name set, evaluate checkpoints/runs/<run_name>/<dataset>_<class>/<which>.pth.
+    parser.add_argument("--which", type=str, default="ema", choices=["last", "ema"],
+                        help="Checkpoint within the run directory to evaluate (default ema).")
     parser.add_argument("--log_file", type=str, default="logs/eval_clean_wrn_visa.log")
     args = parser.parse_args()
     run_evaluation(args)
