@@ -9,8 +9,14 @@ set -euo pipefail
 NAME="$1"; HOURS="$2"; shift 2
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "${ROOT}/logs/slurm"
-# Branch the job must run on, captured now (at submit time). Override with EXPECT_BRANCH.
-EXPECT_BRANCH="${EXPECT_BRANCH:-$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)}"
+# Branch the job must run on. Hardcoded: all runs must use the loss/eval fix branch.
+EXPECT_BRANCH="fix/loss-eval"
+# Refuse to submit from the wrong branch (catch the mistake before the job queues).
+CUR_BRANCH="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD)"
+if [ "${CUR_BRANCH}" != "${EXPECT_BRANCH}" ]; then
+    echo "ERROR: on branch '${CUR_BRANCH}', must submit from '${EXPECT_BRANCH}'. Run: git checkout ${EXPECT_BRANCH}" >&2
+    exit 1
+fi
 SCRIPT=$(cat <<EOF
 #!/bin/bash
 #SBATCH -c 10
