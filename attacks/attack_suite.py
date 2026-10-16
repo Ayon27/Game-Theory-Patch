@@ -73,6 +73,7 @@ def attack_objective(out,
     logits, scores = split_outputs(out, mode)
     if objective == "legacy":
         objective = _legacy_objective(mode)
+    objective = objective.replace("threat", "detection+flip")
     ref = scores if scores is not None else logits
     bs = ref.size(0)
     if labels is None:

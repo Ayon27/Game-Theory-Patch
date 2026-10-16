@@ -42,13 +42,22 @@ if [ "${TRAINING_MODE}" = "ramp" ]; then
         --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
         --ema --anomaly_gen fgaware --top_k_patch 5 \
         --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"
+elif [ "${TRAINING_MODE}" = "patchguard" ]; then
+    python3 -u run_adv_training.py \
+        --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
+        --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" \
+        --optimizer adamw --training_mode patchguard \
+        --step_train "${STEP_TRAIN}" \
+        --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
+        --ema --anomaly_gen fgaware --top_k_patch 5 \
+        --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"
 else
     python3 -u run_adv_training.py \
         --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
         --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" --beta "${BETA}" \
         --optimizer adamw --training_mode trades \
         --step_train "${STEP_TRAIN}" \
-        --inner_obj "${INNER_OBJ:-kl+threat}" --lambda_img "${LAMBDA_IMG:-0.25}" --lambda_patch "${LAMBDA_PATCH:-1.0}" --lambda_score "${LAMBDA_SCORE:-5.0}" \
+        --inner_obj "${INNER_OBJ:-kl+threat}" --lambda_img "${LAMBDA_IMG:-0.25}" --lambda_patch "${LAMBDA_PATCH:-1.0}" --lambda_score "${LAMBDA_SCORE:-1.0}" \
         --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
         --ema --anomaly_gen fgaware --top_k_patch 5 \
         --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"

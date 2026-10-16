@@ -38,7 +38,6 @@ slurm-*.err
 # Experiment results and matrices
 *payoff_matrix/
 results/*
-!results/.gitkeep
 outputs/
 runs/
 wandb/
