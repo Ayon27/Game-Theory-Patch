@@ -30,7 +30,9 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                                   steps: int = DEFAULT_CONFIG["step_test"],
                                   mode: str = DEFAULT_CONFIG["mode"],
                                   device: str = DEFAULT_CONFIG["device"],
-                                  top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> Dict[str, float]:
+                                  top_k: int = DEFAULT_CONFIG["top_k_patch"],
+                                  objective: str = "detection",
+                                  attack_weights: List[float] = None) -> Dict[str, float]:
     """
     Evaluates a specific defense model against a specific attack vector across a DataLoader.
     """
@@ -69,6 +71,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
             images_in = clean_images
         elif attack_name == "PGD_Linf":
             images_in = generate_pgd_adversarial(
+                objective=objective,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
@@ -80,6 +83,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
             )
         elif attack_name == "APGD_Linf":
             images_in = generate_apgd_adversarial(
+                objective=objective,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
@@ -91,6 +95,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
             )
         elif attack_name == "MIM":
             images_in = generate_mim_adversarial(
+                objective=objective,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
@@ -101,7 +106,9 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
             )
         elif attack_name == "AE_SAGA":
             images_in = generate_ae_saga_adversarial(
+                objective=objective,
                 models=attack_models,
+                weights=attack_weights,
                 images=clean_images,
                 labels=labels,
                 masks=patch_masks,
@@ -192,8 +199,9 @@ def run_game_theoretic_evaluation(defense_experts: Dict[str, torch.nn.Module],
         if a in ["Clean", "AE_SAGA"]:
             attack_names.append(a)
         else:
-            for exp_name in defense_experts.keys():
-                attack_names.append(f"{a}[{exp_name}]")
+            # White-box against every defense strategy, including ensembles (adaptive attacker).
+            for strat_name in defense_strategies.keys():
+                attack_names.append(f"{a}[{strat_name}]")
 
     def_list = list(defense_strategies.keys())
     payoff_matrix = np.zeros((len(def_list), len(attack_names)))
@@ -215,7 +223,7 @@ def run_game_theoretic_evaluation(defense_experts: Dict[str, torch.nn.Module],
             if "[" in att_name:
                 base_att, target_def = att_name.split("[")
                 target_def = target_def.rstrip("]")
-                att_models = [defense_experts[target_def]]
+                att_models = [defense_strategies[target_def]]
             elif att_name == "AE_SAGA":
                 base_att = "AE_SAGA"
                 att_models = list(defense_experts.values())
@@ -244,6 +252,20 @@ def run_game_theoretic_evaluation(defense_experts: Dict[str, torch.nn.Module],
         defense_names=def_list,
         attack_names=attack_names
     )
+
+    # ─── 4. Expectation-over-strategy attacker: attack the p*-weighted mixture, add column, re-solve ───
+    p_star = [game_solution["defender_distribution"][d] for d in def_list]
+    eot_col = np.zeros((len(def_list), 1))
+    for i, def_name in enumerate(def_list):
+        res = evaluate_defense_under_attack(
+            defense_model=defense_strategies[def_name], data_loader=test_loader, attack_name="AE_SAGA",
+            attack_models=[defense_strategies[d] for d in def_list], epsilon=epsilon, steps=steps,
+            mode=mode, device=device, attack_weights=p_star)
+        eot_col[i, 0] = res.get(primary_metric_key, 0.0)
+        print(f"  [{def_name}] vs. EOT[p*]: {primary_metric_key} = {eot_col[i, 0] * 100:.2f}%")
+    payoff_matrix = np.concatenate([payoff_matrix, eot_col], axis=1)
+    attack_names = attack_names + ["EOT[p*]"]
+    game_solution = solve_minimax_game(payoff_matrix=payoff_matrix, defense_names=def_list, attack_names=attack_names)
 
     print("\n" + "=" * 75)
     print("GAME-THEORETIC MINIMAX SOLUTION")

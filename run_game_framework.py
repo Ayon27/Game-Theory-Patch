@@ -29,6 +29,9 @@ def main():
         description="Run Game-Theoretic Minimax Ensembling & Adversarial Evaluation"
     )
     parser = add_common_cli_arguments(parser)
+    parser.add_argument("--defense_runs", nargs="*", default=None,
+                        help="Run name per expert, e.g. dino=dev_R2 wrn=wrn_trades (default <model>_trades).")
+    parser.add_argument("--which", type=str, default="ema", choices=["last", "ema"])
     args = parser.parse_args()
     config = parse_and_merge_config(args)
 
@@ -68,20 +71,14 @@ def main():
             defense_experts = {}
             ckpt_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
             training_type = config.get("training_type", DEFAULT_CONFIG["training_type"])
+            run_map = dict(item.split("=", 1) for item in (args.defense_runs or []))
             for name in defense_pool:
-                # Check for trained checkpoint across direct, typed, and legacy directories
-                possible_paths = [
-                    os.path.join(ckpt_dir, name, f"{dataset_name}_{cls}_wa.pth"),
-                    os.path.join(ckpt_dir, name, f"{dataset_name}_{cls}_last.pth"),
-                    os.path.join(ckpt_dir, training_type, name, f"{dataset_name}_{cls}_wa.pth"),
-                    os.path.join(ckpt_dir, training_type, name, f"{dataset_name}_{cls}_last.pth"),
-                ]
-                ckpt_path = None
-                for p in possible_paths:
-                    if os.path.exists(p):
-                        ckpt_path = p
-                        break
-
+                # Finished run directories only (DONE marker); no silent fallback to stale *_wa.pth files.
+                run = run_map.get(name, f"{name}_trades")
+                run_dir = os.path.join(ckpt_dir, "runs", run, f"{dataset_name}_{cls}")
+                ckpt_path = os.path.join(run_dir, f"{args.which}.pth")
+                if not os.path.exists(os.path.join(run_dir, "DONE")) or not os.path.exists(ckpt_path):
+                    raise FileNotFoundError(f"No finished checkpoint for '{name}' at {ckpt_path}")
                 exp = get_model(
                     model_name=name, mode=mode,
                     training_type=training_type,

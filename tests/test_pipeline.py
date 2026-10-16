@@ -278,6 +278,66 @@ def test_evaluate_dataloader_percentage_scale():
     print("  -> evaluate_dataloader percentage scaling PASSED.")
 
 
+def test_fixes_regression():
+    """Regression tests for the bugs fixed on branch fix/loss-eval."""
+    print("Testing fix regressions (reg gradient, objectives, APGD, Bernoulli KL, strict load)...")
+    import os
+    import tempfile
+    from training.losses import bernoulli_kl_logits
+    from attacks.attack_suite import attack_objective
+    from models.model_utils import load_model_weights
+
+    torch.manual_seed(0)
+    # 1. Bernoulli KL is exactly zero at equal logits, positive otherwise
+    s = torch.randn(4, 256) * 8
+    assert bernoulli_kl_logits(s, s).abs().max().item() == 0.0
+    assert bernoulli_kl_logits(s, s + 1.0).min().item() >= 0.0
+
+    # 2. Attention regularizer reaches the backbone through trades_loss
+    dino = build_dino_model(image_size=224, mode="both", pretrained=False, device="cpu")
+    x = torch.rand(2, 3, 224, 224)
+    y = torch.tensor([0, 1])
+    m = torch.zeros(2, 256); m[1, :8] = 1.0
+    qkv = dino.feature_extractor.pretrained_model.blocks[11].attn.qkv.weight
+    grads = []
+    for alpha in (0.0, 1.0):
+        dino.zero_grad()
+        loss, met = trades_loss(dino, x, y, m, perturb_steps=1, beta=1.0, use_reg=True, reg_alpha=alpha,
+                                reg_type="kl_uniform", inner_obj="kl+threat", lambda_score=1.0)
+        loss.backward()
+        grads.append(qkv.grad.clone())
+    assert met["reg_loss"] > 0, "attention regularizer inactive"
+    assert not torch.allclose(grads[0], grads[1]), "reg_alpha does not change the backbone gradient"
+
+    # 3. Robust loss is ~0 at eps=0 in eval mode (no dropout)
+    dino.eval()
+    _, met0 = trades_loss(dino, x, y, m, epsilon=0.0, perturb_steps=1, beta=1.0, use_reg=False)
+    assert met0["robust_loss"] < 1e-5, met0["robust_loss"]
+
+    # 4. Objectives are per-sample, and APGD runs at the default iteration count
+    out = dino(x)
+    for obj in ("detection", "flip", "head", "detection+flip"):
+        assert attack_objective(out, y, m, obj).shape == (2,), obj
+    adv = generate_apgd_adversarial(dino, x, y, m, epsilon=8 / 255, n_iter=40, mode="both", objective="detection")
+    assert (adv - x).abs().max() <= 8 / 255 + 1e-5
+    with torch.no_grad():
+        l0 = attack_objective(dino(x), y, m, "detection")
+        l1 = attack_objective(dino(adv), y, m, "detection")
+    assert (l1 >= l0 - 1e-4).all(), "APGD decreased the objective"
+
+    # 5. Strict loading rejects mismatched state dicts
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "bad.pth")
+        sd = dino.state_dict(); sd.pop("image_head.weight")
+        torch.save(sd, p)
+        try:
+            load_model_weights(build_dino_model(pretrained=False, device="cpu"), p, strict=True)
+            raise AssertionError("strict load should have failed")
+        except RuntimeError:
+            pass
+    print("  -> Fix regressions PASSED.")
+
+
 if __name__ == "__main__":
     print("\n=======================================================")
     print("RUNNING REFACTORED PIPELINE VERIFICATION TESTS")
@@ -289,6 +349,7 @@ if __name__ == "__main__":
     test_dm_improves_at_trades()
     test_attacks()
     test_game_theory_minimax_solver()
+    test_fixes_regression()
     print("\n=======================================================")
     print("ALL VERIFICATION TESTS PASSED SUCCESSFULLY!")
     print("=======================================================\n")

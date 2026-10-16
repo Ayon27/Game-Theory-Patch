@@ -90,8 +90,9 @@ def bernoulli_kl_logits(s_ref: torch.Tensor, s_other: torch.Tensor) -> torch.Ten
     Exactly zero when s_other == s_ref; no clamping needed."""
     s_ref, s_other = s_ref.float(), s_other.float()
     q = torch.sigmoid(s_ref)
-    return (q * (F.logsigmoid(s_ref) - F.logsigmoid(s_other))
-            + (1.0 - q) * (F.logsigmoid(-s_ref) - F.logsigmoid(-s_other)))
+    kl = (q * (F.logsigmoid(s_ref) - F.logsigmoid(s_other))
+          + (1.0 - q) * (F.logsigmoid(-s_ref) - F.logsigmoid(-s_other)))
+    return kl.clamp_min(0.0)  # removes ~1e-8 float rounding below zero for saturated logits
 
 
 def topk_score(scores: torch.Tensor, k: int) -> torch.Tensor:
