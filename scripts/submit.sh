@@ -34,6 +34,9 @@ SCRIPT=$(cat <<EOF
 #SBATCH -o ${ROOT}/logs/slurm/${NAME}-%j.out
 #SBATCH -e ${ROOT}/logs/slurm/${NAME}-%j.err
 cd ${ROOT}
+$(for v in RUN_NAME DATASET WHICH EPOCHS CLASSES SKIP_EXISTING EXTRA_ARGS PARTITION; do
+    [ -n "${!v+x}" ] && printf 'export %s=%q\n' "$v" "${!v}"
+  done)
 # Fail loudly if the working tree is not on the branch this job was submitted from.
 CUR=\$(git rev-parse --abbrev-ref HEAD)
 if [ "\$CUR" != "${EXPECT_BRANCH}" ]; then
