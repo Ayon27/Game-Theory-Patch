@@ -185,9 +185,15 @@ class PretrainedWideResNet(nn.Module):
                  patches_per_side: int = DEFAULT_CONFIG["image_size"] // DEFAULT_CONFIG["patch_size"],
                  mode: str = DEFAULT_CONFIG["mode"],
                  pretrained: bool = DEFAULT_CONFIG["pretrained"],
-                 gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"]):
+                 gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
+                 normalize_input: bool = DEFAULT_CONFIG["wrn_normalize"],
+                 trainable_from: str = DEFAULT_CONFIG["wrn_trainable_from"]):
         super().__init__()
         self.num_classes = num_classes
+        # torchvision ImageNet weights expect mean/std-normalized inputs; images arrive in [0, 1].
+        self.normalize_input = normalize_input
+        self.register_buffer("mu", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
         self.patches_per_side = patches_per_side
         self.num_patches = patches_per_side * patches_per_side
         self.mode = mode
@@ -216,14 +222,19 @@ class PretrainedWideResNet(nn.Module):
 
         self.pretrained = pretrained
 
-        # Freeze early backbone parameters if pretrained, while allowing layer4 to adapt to defect features
+        # Freeze stages before `trainable_from` (frozen non-robust features cannot become robust).
+        stages = ["stem", "layer1", "layer2", "layer3", "layer4"]
+        first = 0 if trainable_from == "all" else stages.index(trainable_from)
+        self.frozen_modules = []
         if pretrained:
-            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3]:
-                for param in m.parameters():
-                    param.requires_grad = False
-                m.eval()
-            for param in self.layer4.parameters():
-                param.requires_grad = True
+            groups = {"stem": [self.conv1, self.bn1], "layer1": [self.layer1], "layer2": [self.layer2],
+                      "layer3": [self.layer3], "layer4": [self.layer4]}
+            for name in stages[:first]:
+                for m in groups[name]:
+                    for param in m.parameters():
+                        param.requires_grad = False
+                    m.eval()
+                    self.frozen_modules.append(m)
 
         self._init_heads()
 
@@ -235,8 +246,8 @@ class PretrainedWideResNet(nn.Module):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if getattr(self, "pretrained", False) and mode:
-            for m in [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3]:
+        if mode:
+            for m in getattr(self, "frozen_modules", []):
                 m.eval()
 
     def set_mode(self, mode: str):
@@ -244,6 +255,8 @@ class PretrainedWideResNet(nn.Module):
         self.mode = mode
 
     def forward(self, x: torch.Tensor, *args, **kwargs):
+        if self.normalize_input:
+            x = (x - self.mu) / self.std
         x = self.conv1(x)
         x = self.bn1(x)
         x = self.relu(x)
@@ -286,6 +299,8 @@ def build_wrn_model(
     device: str = DEFAULT_CONFIG["device"],
     pretrained: bool = DEFAULT_CONFIG["pretrained"],
     pretrained_path: str = DEFAULT_CONFIG["pretrained_path"],
+    wrn_normalize: bool = DEFAULT_CONFIG["wrn_normalize"],
+    wrn_trainable_from: str = DEFAULT_CONFIG["wrn_trainable_from"],
 ) -> nn.Module:
     """
     Builds and returns the WideResNet model.
@@ -299,7 +314,9 @@ def build_wrn_model(
             patches_per_side=patches_per_side,
             mode=mode,
             pretrained=True,
-            gradient_checkpointing=gradient_checkpointing
+            gradient_checkpointing=gradient_checkpointing,
+            normalize_input=wrn_normalize,
+            trainable_from=wrn_trainable_from,
         )
     else:
         model = WideResNet(
@@ -309,7 +326,7 @@ def build_wrn_model(
             gradient_checkpointing=gradient_checkpointing,
         )
         if pretrained_path is not None:
-            load_model_weights(model, pretrained_path, device="cpu")
+            load_model_weights(model, pretrained_path, device="cpu", strict=False)
 
     return model.to(device)
 

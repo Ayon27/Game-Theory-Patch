@@ -48,9 +48,10 @@ def main():
         cls_config = config.copy()
         cls_config["class_name"] = cls
 
-        ckpt_dir = Path(config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])) / config.get("model_name", DEFAULT_CONFIG["model_name"])
-        expected_ckpt = ckpt_dir / f"{dataset}_{cls}_last.pth"
-        if config.get("skip_existing", False) and expected_ckpt.exists():
+        run_name = config.get("run_name") or f"{config['model_name']}_{config['training_mode']}"
+        run_dir = Path(config["checkpoint_dir"]) / "runs" / run_name / f"{dataset}_{cls}"
+        expected_ckpt = run_dir / "last.pth"
+        if config.get("skip_existing", False) and (run_dir / "DONE").exists():
             print(f"[SKIP] Checkpoint already exists for class '{cls}' at {expected_ckpt}. Skipping training.")
             completed.append((cls, str(expected_ckpt)))
             continue

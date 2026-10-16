@@ -37,15 +37,17 @@ def patchify(x: torch.Tensor, patch_size: int = DEFAULT_CONFIG["patch_size"]) ->
     return patches
 
 
-def label_patch(patchified_masks: torch.Tensor) -> torch.Tensor:
+def label_patch(patchified_masks: torch.Tensor, rule: str = "any", frac: float = 0.05) -> torch.Tensor:
     """
-    Determines if each patch contains any anomalous pixel.
-    Args:
-        patchified_masks: [B, num_patches, C, patch_size, patch_size]
-    Returns:
-        labels: [B, num_patches] float binary tensor (0.0 = normal, 1.0 = anomaly)
+    Patch labels from patchified masks [B, N, C, p, p] -> [B, N] in {0, 1}.
+    rule='any'  : anomalous if any pixel > 0 (PatchGuard code)
+    rule='frac' : anomalous if more than `frac` of the pixels are anomalous (PatchGuard paper, 5%)
     """
-    return torch.any(patchified_masks > 0.0, dim=(2, 3, 4)).float()
+    if rule == "any":
+        return torch.any(patchified_masks > 0.0, dim=(2, 3, 4)).float()
+    if rule == "frac":
+        return ((patchified_masks > 0.5).float().mean(dim=(2, 3, 4)) > frac).float()
+    raise ValueError(f"Unknown patch label rule '{rule}'")
 
 
 def get_dataloader(dataset_name: str,

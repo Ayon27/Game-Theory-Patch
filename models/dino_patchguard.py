@@ -201,23 +201,39 @@ class DINOPatchGuard(nn.Module):
         else:
             return logits, patch_scores
 
-    def get_attention_regularization_loss(self, delta: float = None) -> torch.Tensor:
+    # Per-layer weights of PatchGuard's public KL-to-uniform regularizer (layers 6, 9, 12).
+    KL_UNIFORM_COEFS = (0.005, 0.01, 0.05)
+
+    def get_attention_regularization_loss(self, reg_type: str = "kl_uniform", delta: float = None) -> torch.Tensor:
         """
-        PatchGuard Attention Uniformity Regularization (Eq. 5 in Nafez et al., CVPR 2025).
-        R = (1/H) * sum_h sum_j sum_k ReLU(delta - A_{h,j,k})
-        Penalizes attention collapse by forcing attention weights toward uniform degree.
+        Attention-degree regularizer on the attention maps cached by the last
+        forward(x, use_reg=True). Must be read BEFORE any other forward pass, which
+        overwrites the cache.
+
+        kl_uniform   : PatchGuard public code (rohban-lab/PatchGuard loss.py, reg_type="KL_divergence"):
+                       sum_l c_l * kl_div(log A_l, U, reduction='mean'), c = (0.005, 0.01, 0.05).
+        relu_uniform : (1/L) sum_l N * mean ReLU(1/N - A_l) (previous implementation in this repo).
+        inv_mass     : PatchGuard paper Eq. 4: 1 / sum A * 1(A <= delta), averaged over the batch.
         """
         weights = getattr(self, "last_attn_weights", None)
         if not weights:
-            return torch.tensor(0.0, device=self.device)
-        if delta is None:
-            delta = 1.0 / self.num_patches
-        reg = torch.tensor(0.0, device=self.device)
-        for w in weights:
-            # w shape: [B, H, N, N]
-            penalty = F.relu(delta - w)
-            reg = reg + penalty.mean() * w.shape[-1]
-        return reg / len(weights)
+            raise RuntimeError("No cached attention maps: call forward(x, use_reg=True) immediately before.")
+        n = weights[0].shape[-1]
+        delta = delta if delta is not None else 1.0 / n
+        reg = 0.0
+        for i, w in enumerate(weights):
+            w = w.float()  # [B, H, N, N]
+            if reg_type == "kl_uniform":
+                coef = self.KL_UNIFORM_COEFS[i] if i < len(self.KL_UNIFORM_COEFS) else self.KL_UNIFORM_COEFS[-1]
+                reg = reg + coef * F.kl_div(torch.log(w + 1e-8), torch.full_like(w, 1.0 / n), reduction="mean")
+            elif reg_type == "relu_uniform":
+                reg = reg + F.relu(delta - w).mean() * n / len(weights)
+            elif reg_type == "inv_mass":
+                mass = (w * (w <= delta).float()).flatten(1).sum(1)
+                reg = reg + (1.0 / (mass + 1e-8)).mean()
+            else:
+                raise ValueError(f"Unknown reg_type '{reg_type}'")
+        return reg
 
 
 def build_dino_model(image_size: int = DEFAULT_CONFIG["image_size"],

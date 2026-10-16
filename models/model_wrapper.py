@@ -65,11 +65,15 @@ class ExpertWrapper(nn.Module):
         x = x.to(self.device)
         return self.model(x, *args, **kwargs)
 
-    def get_attention_regularization_loss(self, *args, **kwargs) -> torch.Tensor:
-        """Delegates attention uniformity regularization to base model if supported."""
+    def get_attention_regularization_loss(self, *args, **kwargs) -> Optional[torch.Tensor]:
+        """Delegates to the base model; None if the architecture has no attention regularizer."""
         if hasattr(self.model, "get_attention_regularization_loss"):
             return self.model.get_attention_regularization_loss(*args, **kwargs)
-        return torch.tensor(0.0, device=self.device)
+        return None
+
+    @property
+    def supports_attention_reg(self) -> bool:
+        return hasattr(self.model, "get_attention_regularization_loss")
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor):
@@ -255,6 +259,7 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
                 device=device,
                 pretrained=pretrained,
                 pretrained_path=pretrained_path,
+                **{k: v for k, v in model_kwargs.items() if k.startswith("wrn_")},
             )
             display_name = "WRN"
         elif training_type == "ramp":
@@ -266,6 +271,7 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
                 device=device,
                 pretrained=pretrained,
                 pretrained_path=pretrained_path,
+                **{k: v for k, v in model_kwargs.items() if k.startswith("wrn_")},
             )
             display_name = "WRN-RAMP"
         else:

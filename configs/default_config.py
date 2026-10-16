@@ -102,12 +102,38 @@ DEFAULT_CONFIG = {
     "top_k_patch": 5,                      # Top-k patches averaged for patch-to-image score (5 matches PatchGuard paper)
     "use_attention_reg": True,             # PatchGuard Attention Uniformity Regularization (ViT defense)
     "reg_alpha": 1.0,                      # Attention regularization loss weight (PatchGuard standard: 1.0)
+    "reg_type": "kl_uniform",              # 'kl_uniform' (PatchGuard code), 'relu_uniform' (old), 'inv_mass' (paper Eq. 4)
+    "reg_on_adv": False,                   # Also regularize attention on the adversarial forward (PatchGuard does)
+
+    # ─── Multi-task TRADES loss (training/losses.py) ───
+    "inner_obj": "kl",                     # Inner max: 'kl' (TRADES), 'threat' (detection+flip), 'kl+threat'
+    "lambda_img": 1.0,                     # Weight of image-head KL in the robust term
+    "lambda_patch": 1.0,                   # Weight of mean patch Bernoulli KL
+    "lambda_score": 0.0,                   # Weight of Bernoulli KL on the top-k image score
+    "img_clean_weight": 1.0,               # Weight of the clean image-head CE
+    "detach_clean_target": False,          # TRADES / DM-AT do not detach the clean side of the KL
+    "class_adaptive_beta": False,          # Per-class beta table (tuned on test results; off for clean comparisons)
+    "ema": True,                           # Exponential weight averaging (DM-Improves-AT)
+    "ema_decay": 0.995,
+    "ema_warmup_frac": 0.025,
+    "lr_min_factor": 0.0,                  # Cosine eta_min = lr * factor (PatchGuard: 0.0125); 0 -> 1e-6
+    "run_name": None,                      # checkpoints/runs/<run_name>/<dataset>_<class>/
+    "keep_epoch_ckpts": False,             # Also keep epoch_XXX.pth at every save interval
+    "max_train_batches": 0,                # Debug: limit batches per epoch (0 = all)
+    "anomaly_gen": "fgaware",              # 'fgaware' (PatchGuard-style) or 'legacy' (pre-fix generator)
+    "patch_label_rule": "any",             # 'any' pixel (PatchGuard code) or 'frac' (>= 5% of patch, paper)
+    "aux_data_path": None,                 # Optional generated normals (.npz or image folder)
+    "aux_fraction": 0.0,                   # Fraction of each normal batch drawn from aux data
+    "wrn_normalize": True,                 # ImageNet mean/std normalization inside pretrained WRN
+    "wrn_trainable_from": "layer3",        # First trainable WRN stage ('layer1'..'layer4', 'all')
 }
 
 
-def get_class_beta(dataset: str, class_name: str, beta: float = None) -> float:
-    """Returns class-adaptive TRADES beta respecting subtle defect ceilings."""
+def get_class_beta(dataset: str, class_name: str, beta: float = None, adaptive: bool = False) -> float:
+    """Returns beta; the per-class subtle-defect table only applies when adaptive=True."""
     base_beta = DEFAULT_CONFIG["beta"] if beta is None else beta
+    if not adaptive:
+        return base_beta
     subtle_map = SUBTLE_ANOMALY_BETA.get(str(dataset).lower(), {})
     subtle_val = subtle_map.get(str(class_name).lower())
     if subtle_val is not None:
@@ -142,7 +168,8 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
 
     # Adversarial Training (DM-Improves-AT & PGD-AT)
-    parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at"], help="Training mode.")
+    parser.add_argument("--training_mode", type=str, default=D["training_mode"], choices=["trades", "pgd_at", "patchguard"],
+                        help="'trades' (ours), 'pgd_at', or 'patchguard' (baseline recipe B2/B3).")
     parser.add_argument("--epochs", type=int, default=D["epochs"], help="Total training epochs.")
     parser.add_argument("--lr", type=float, default=D["lr"], help="Learning rate.")
     parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
@@ -182,6 +209,31 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--use_attention_reg", action=argparse.BooleanOptionalAction, default=D["use_attention_reg"],
                         help="Enable PatchGuard attention uniformity regularization.")
     parser.add_argument("--reg_alpha", type=float, default=D["reg_alpha"], help="Attention regularization weight.")
+    parser.add_argument("--reg_type", type=str, default=D["reg_type"], choices=["kl_uniform", "relu_uniform", "inv_mass"])
+    parser.add_argument("--reg_on_adv", action=argparse.BooleanOptionalAction, default=D["reg_on_adv"])
+
+    # Multi-task TRADES loss
+    parser.add_argument("--inner_obj", type=str, default=D["inner_obj"], choices=["kl", "threat", "kl+threat"])
+    parser.add_argument("--lambda_img", type=float, default=D["lambda_img"])
+    parser.add_argument("--lambda_patch", type=float, default=D["lambda_patch"])
+    parser.add_argument("--lambda_score", type=float, default=D["lambda_score"])
+    parser.add_argument("--img_clean_weight", type=float, default=D["img_clean_weight"])
+    parser.add_argument("--detach_clean_target", action=argparse.BooleanOptionalAction, default=D["detach_clean_target"])
+    parser.add_argument("--class_adaptive_beta", action=argparse.BooleanOptionalAction, default=D["class_adaptive_beta"])
+    parser.add_argument("--ema", action=argparse.BooleanOptionalAction, default=D["ema"])
+    parser.add_argument("--ema_decay", type=float, default=D["ema_decay"])
+    parser.add_argument("--ema_warmup_frac", type=float, default=D["ema_warmup_frac"])
+    parser.add_argument("--lr_min_factor", type=float, default=D["lr_min_factor"])
+    parser.add_argument("--run_name", type=str, default=D["run_name"])
+    parser.add_argument("--keep_epoch_ckpts", action=argparse.BooleanOptionalAction, default=D["keep_epoch_ckpts"])
+    parser.add_argument("--max_train_batches", type=int, default=D["max_train_batches"])
+    parser.add_argument("--anomaly_gen", type=str, default=D["anomaly_gen"], choices=["fgaware", "legacy"])
+    parser.add_argument("--patch_label_rule", type=str, default=D["patch_label_rule"], choices=["any", "frac"])
+    parser.add_argument("--aux_data_path", type=str, default=D["aux_data_path"])
+    parser.add_argument("--aux_fraction", type=float, default=D["aux_fraction"])
+    parser.add_argument("--wrn_normalize", action=argparse.BooleanOptionalAction, default=D["wrn_normalize"])
+    parser.add_argument("--wrn_trainable_from", type=str, default=D["wrn_trainable_from"],
+                        choices=["layer1", "layer2", "layer3", "layer4", "all"])
 
     return parser
 
