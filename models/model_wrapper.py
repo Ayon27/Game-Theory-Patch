@@ -231,7 +231,11 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
               checkpoint_path: Optional[str] = None,
               pretrained: bool = DEFAULT_CONFIG["pretrained"],
               pretrained_path: Optional[str] = DEFAULT_CONFIG["pretrained_path"],
-              triage_mode: str = DEFAULT_CONFIG["triage_mode"]) -> ExpertWrapper:
+              triage_mode: str = DEFAULT_CONFIG["triage_mode"],
+              strict: bool = True,
+              key_map: Optional[dict] = None,
+              allow_missing=(),
+              **model_kwargs) -> ExpertWrapper:
     """
     Factory function to instantiate, optionally load, and wrap any defense model.
     Supported model architectures: 'wrn', 'dino', 'cait'
@@ -282,8 +286,10 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
     else:
         raise ValueError(f"Unknown model_name '{model_name}'. Must be 'wrn', 'dino', or 'cait'.")
 
-    if checkpoint_path and os.path.exists(checkpoint_path):
-        load_model_weights(base_model, checkpoint_path, device=device)
+    if checkpoint_path:
+        # A requested-but-missing checkpoint is an error, not a silent fallback to random weights.
+        load_model_weights(base_model, checkpoint_path, device=device, strict=strict,
+                           key_map=key_map, allow_missing=allow_missing)
 
     return ExpertWrapper(
         model_name=display_name,

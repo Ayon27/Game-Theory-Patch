@@ -1,24 +1,40 @@
 """
 Unified Adversarial Attack Suite
 ================================
-Supports PGD, APGD (Linf, L2, L1), MIM (Momentum Iterative Method), and
-AE-SAGA (Adversarial Ensemble Self-Attention Gradient Attack).
-Aligned with both Image-level classification and Patch-level anomaly detection.
+White-box PGD (with restarts and best-iterate tracking), APGD (Croce & Hein, 2020),
+MIM, AE-SAGA (ensemble), and black-box Square (Andriushchenko et al., 2020).
+
+All attacks MAXIMIZE a per-sample objective returned by `attack_objective`:
+
+    detection : (1 - 2y) * mean(top-k patch logits)
+                Raises the image score of normal images and lowers it for anomalous
+                ones -- the attack on the score that is actually reported (image AUROC).
+    flip      : PatchGuard localization attack. Raises normal-patch logits and lowers
+                anomalous-patch logits (pixel AUROC). Identical to rohban-lab/PatchGuard.
+    head      : (1 - 2y) * (z_1 - z_0) on the image-classification head.
+    ce        : cross-entropy of the image head.
+    legacy    : pre-fix behaviour (ce for mode='image', flip for 'patch', ce+flip for 'both').
+
+Objectives can be combined with '+', e.g. "detection+flip".
 """
+
+from typing import List, Optional, Tuple
+import math
 
 import torch
 import torch.nn.functional as F
-from typing import List, Optional
 
 from configs.default_config import DEFAULT_CONFIG
 from .attack_utils import project_linf, project_l2, project_l1
 
 
+# ─────────────────────────────── Objectives ───────────────────────────────
+
 class PatchAttackLoss(torch.nn.Module):
     """
-    Patch-level adversarial attack objective function.
-    Maximizes anomaly scores on normal background patches (inducing false alarms)
-    and suppresses anomaly scores on genuine defect patches (inducing missed detections).
+    Patch-level adversarial attack objective (PatchGuard localization attack).
+    Maximizes anomaly scores on normal patches and suppresses scores on anomalous patches.
+    Returns (per-sample loss [B], summed scalar).
     """
     def forward(self, patch_scores: torch.Tensor, patch_masks: torch.Tensor):
         zeros_count = torch.clamp((patch_masks == 0).sum(dim=1).float(), min=1.0)
@@ -34,44 +50,125 @@ class PatchAttackLoss(torch.nn.Module):
 _patch_attack_loss = PatchAttackLoss()
 
 
+def split_outputs(out, mode: str = "both") -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Normalize a model output to (logits, patch_scores)."""
+    if isinstance(out, tuple):
+        return out[0], out[1]
+    if mode == "image":
+        return out, None
+    return None, out
+
+
+def _legacy_objective(mode: str) -> str:
+    return {"image": "ce", "patch": "flip"}.get(mode, "ce+flip")
+
+
+def attack_objective(out,
+                     labels: Optional[torch.Tensor],
+                     patch_masks: Optional[torch.Tensor],
+                     objective: str = "legacy",
+                     mode: str = "both",
+                     top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> torch.Tensor:
+    """Per-sample attack objective [B] to be MAXIMIZED."""
+    logits, scores = split_outputs(out, mode)
+    if objective == "legacy":
+        objective = _legacy_objective(mode)
+    ref = scores if scores is not None else logits
+    bs = ref.size(0)
+    if labels is None:
+        labels = torch.zeros(bs, dtype=torch.long, device=ref.device)
+    sign = 1.0 - 2.0 * labels.float().view(-1)  # +1 normal, -1 anomalous
+
+    total = torch.zeros(bs, device=ref.device, dtype=torch.float32)
+    for term in objective.split("+"):
+        term = term.strip()
+        if term == "detection":
+            if scores is None:
+                raise ValueError("'detection' objective needs patch scores")
+            k = min(top_k, scores.size(1))
+            total = total + sign * scores.float().topk(k, dim=1).values.mean(1)
+        elif term == "flip":
+            if scores is None:
+                raise ValueError("'flip' objective needs patch scores")
+            pm = patch_masks if patch_masks is not None else torch.zeros_like(scores)
+            total = total + _patch_attack_loss(scores.float(), pm.float())[0]
+        elif term == "head":
+            if logits is None:
+                raise ValueError("'head' objective needs image logits")
+            total = total + sign * (logits[:, 1] - logits[:, 0]).float()
+        elif term == "ce":
+            if logits is None:
+                raise ValueError("'ce' objective needs image logits")
+            total = total + F.cross_entropy(logits.float(), labels, reduction="none")
+        else:
+            raise ValueError(f"Unknown attack objective term '{term}'")
+    return total
+
+
 def compute_attack_loss(model: torch.nn.Module,
                         images: torch.Tensor,
                         labels: Optional[torch.Tensor] = None,
                         masks: Optional[torch.Tensor] = None,
-                        mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
-    """
-    Computes the scalar attack loss to maximize for adversarial perturbation generation.
-    Handles 'image', 'patch', and 'both' modes.
-    """
-    out = model(images)
+                        mode: str = DEFAULT_CONFIG["mode"],
+                        objective: str = "legacy",
+                        top_k: int = DEFAULT_CONFIG["top_k_patch"],
+                        reduction: str = "sum") -> torch.Tensor:
+    """Attack objective for a batch: 'sum' (scalar, for gradients) or 'none' (per-sample)."""
+    loss = attack_objective(model(images), labels, masks, objective, mode, top_k)
+    return loss if reduction == "none" else loss.sum()
 
-    if mode == "image":
-        logits = out if not isinstance(out, tuple) else out[0]
-        if labels is None:
-            labels = torch.zeros(images.size(0), dtype=torch.long, device=images.device)
-        return F.cross_entropy(logits, labels)
 
-    elif mode == "patch":
-        scores = out if not isinstance(out, tuple) else out[1]
-        if masks is None:
-            masks = torch.zeros(images.size(0), scores.size(1), device=images.device)
-        _, loss = _patch_attack_loss(scores, masks)
-        return loss
+# ─────────────────────────────── Helpers ───────────────────────────────
 
-    else:  # 'both'
-        if isinstance(out, tuple):
-            logits, scores = out
-        else:
-            logits, scores = out, None
+def _project(x, x_orig, eps, norm):
+    if norm == "linf":
+        return project_linf(x, x_orig, eps)
+    if norm == "l2":
+        return project_l2(x, x_orig, eps)
+    return project_l1(x, x_orig, eps)
 
-        loss = 0.0
-        if logits is not None and labels is not None:
-            loss = loss + F.cross_entropy(logits, labels)
-        if scores is not None and masks is not None:
-            _, p_loss = _patch_attack_loss(scores, masks)
-            loss = loss + p_loss
-        return loss if isinstance(loss, torch.Tensor) else torch.tensor(0.0, device=images.device, requires_grad=True)
 
+def _random_init(x_orig, eps, norm):
+    if norm == "linf":
+        return torch.clamp(x_orig + torch.empty_like(x_orig).uniform_(-eps, eps), 0.0, 1.0)
+    d = torch.randn_like(x_orig)
+    d = d / (d.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-12)
+    r = torch.rand(x_orig.size(0), 1, 1, 1, device=x_orig.device)
+    return _project(x_orig + d * r * eps, x_orig, eps, norm)
+
+
+def _loss_and_grad(model, x, labels, masks, mode, objective, top_k):
+    x = x.detach().clone().requires_grad_(True)
+    loss = attack_objective(model(x), labels, masks, objective, mode, top_k)
+    grad, = torch.autograd.grad(loss.sum(), x)
+    return loss.detach(), grad.detach()
+
+
+def _step(x, grad, step, norm):
+    if norm == "linf" or norm == "l1":
+        return x + step * grad.sign()
+    g = grad / (grad.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-12)
+    return x + step * g
+
+
+class _ModeGuard:
+    """Puts models in eval mode (unless keep_mode) and restores their state afterwards."""
+    def __init__(self, models, keep_mode=False):
+        self.models = models if isinstance(models, (list, tuple)) else [models]
+        self.keep_mode = keep_mode
+
+    def __enter__(self):
+        self.states = [m.training for m in self.models]
+        if not self.keep_mode:
+            for m in self.models:
+                m.eval()
+
+    def __exit__(self, *exc):
+        for m, st in zip(self.models, self.states):
+            m.train(st)
+
+
+# ─────────────────────────────── PGD ───────────────────────────────
 
 def generate_pgd_adversarial(model: torch.nn.Module,
                              images: torch.Tensor,
@@ -82,81 +179,55 @@ def generate_pgd_adversarial(model: torch.nn.Module,
                              step_size: Optional[float] = None,
                              mode: str = DEFAULT_CONFIG["mode"],
                              norm: str = "linf",
-                             random_start: bool = True) -> torch.Tensor:
+                             random_start: bool = True,
+                             objective: str = "legacy",
+                             restarts: int = 1,
+                             track_best: bool = False,
+                             top_k: int = DEFAULT_CONFIG["top_k_patch"],
+                             keep_mode: bool = False) -> torch.Tensor:
     """
-    Projected Gradient Descent (PGD) attack for Linf or L2 balls.
+    Projected Gradient Ascent on a per-sample objective.
+
+    PatchGuard protocol : random_start=False, step_size=2.5*eps/steps, restarts=1, track_best=False.
+    Strong protocol     : random_start=True, fixed step, restarts>1, track_best=True
+                          (returns the per-sample best iterate over all steps and restarts).
+    keep_mode=True keeps the model's current train/eval state (used to replicate training-time attacks).
     """
+    steps = max(int(steps), 1)
     step_size = step_size or (2.5 * epsilon / steps)
     x_orig = images.clone().detach()
+    bs = x_orig.size(0)
+    best_x = x_orig.clone()
+    best_l = torch.full((bs,), -float("inf"), device=x_orig.device)
 
-    if random_start:
-        if norm == "linf":
-            delta = torch.empty_like(images).uniform_(-epsilon, epsilon)
-            x_adv = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
-        else:
-            delta = torch.randn_like(images)
-            x_adv = project_l2(x_orig + delta * 0.5 * epsilon, x_orig, epsilon).detach()
-    else:
-        x_adv = x_orig.clone().detach()
-
-    was_training = model.training
-    model.eval()
-
-    for _ in range(steps):
-        x_adv.requires_grad = True
-        loss = compute_attack_loss(model, x_adv, labels, masks, mode=mode)
-        grad = torch.autograd.grad(loss, x_adv)[0].detach()
-
-        if norm == "linf":
-            x_next = x_adv + step_size * grad.sign()
-            x_adv = project_linf(x_next, x_orig, epsilon).detach()
-        else:
-            # L2 project
-            grad_norm = torch.norm(grad.view(grad.size(0), -1), p=2, dim=1).view(-1, 1, 1, 1) + 1e-12
-            x_next = x_adv + step_size * (grad / grad_norm)
-            x_adv = project_l2(x_next, x_orig, epsilon).detach()
-
-    if was_training:
-        model.train()
-
-    return x_adv
+    with _ModeGuard(model, keep_mode):
+        for r in range(max(int(restarts), 1)):
+            x_adv = _random_init(x_orig, epsilon, norm) if (random_start or r > 0) else x_orig.clone()
+            for _ in range(steps):
+                loss, grad = _loss_and_grad(model, x_adv, labels, masks, mode, objective, top_k)
+                if track_best:
+                    better = loss > best_l
+                    best_l = torch.where(better, loss, best_l)
+                    best_x[better] = x_adv[better]
+                x_adv = _project(_step(x_adv, grad, step_size, norm), x_orig, epsilon, norm).detach()
+            if track_best:
+                with torch.no_grad():
+                    loss = attack_objective(model(x_adv), labels, masks, objective, mode, top_k)
+                better = loss > best_l
+                best_l = torch.where(better, loss, best_l)
+                best_x[better] = x_adv[better]
+            else:
+                best_x = x_adv
+    return best_x.detach()
 
 
-def generate_mim_adversarial(model: torch.nn.Module,
-                             images: torch.Tensor,
-                             labels: Optional[torch.Tensor] = None,
-                             masks: Optional[torch.Tensor] = None,
-                             epsilon: float = DEFAULT_CONFIG["epsilon_test"],
-                             steps: int = DEFAULT_CONFIG["step_test"],
-                             decay: float = 0.5,
-                             mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
-    """
-    Momentum Iterative Method (MIM) attack with velocity vector accumulation.
-    """
-    step_size = epsilon / steps
-    x_orig = images.clone().detach()
-    x_adv = x_orig.clone().detach()
-    velocity = torch.zeros_like(images)
+# ─────────────────────────────── APGD ───────────────────────────────
 
-    was_training = model.training
-    model.eval()
-
-    for _ in range(steps):
-        x_adv.requires_grad = True
-        loss = compute_attack_loss(model, x_adv, labels, masks, mode=mode)
-        grad = torch.autograd.grad(loss, x_adv)[0].detach()
-
-        # Momentum update: L1 normalize gradient and accumulate
-        l1_norm = torch.norm(grad.view(grad.size(0), -1), p=1, dim=1).view(-1, 1, 1, 1) + 1e-12
-        velocity = decay * velocity + (grad / l1_norm)
-
-        x_next = x_adv + step_size * velocity.sign()
-        x_adv = project_linf(x_next, x_orig, epsilon).detach()
-
-    if was_training:
-        model.train()
-
-    return x_adv
+def _apgd_checkpoints(n_iter: int) -> List[int]:
+    p = [0.0, 0.22]
+    while p[-1] < 1.0:
+        p.append(p[-1] + max(p[-1] - p[-2] - 0.03, 0.06))
+    return sorted({int(math.ceil(pj * n_iter)) for pj in p[1:] if math.ceil(pj * n_iter) < n_iter})
 
 
 def generate_apgd_adversarial(model: torch.nn.Module,
@@ -169,105 +240,140 @@ def generate_apgd_adversarial(model: torch.nn.Module,
                               norm: str = "linf",
                               mode: str = DEFAULT_CONFIG["mode"],
                               rho: float = 0.75,
-                              alpha: float = 0.75) -> torch.Tensor:
+                              alpha: float = 0.75,
+                              objective: str = "legacy",
+                              top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> torch.Tensor:
     """
-    Auto-PGD (APGD) with adaptive step size and checkpoint halving schedule.
+    Auto-PGD (Croce & Hein, 2020) with momentum, per-sample step-size halving at the
+    checkpoint schedule, and per-sample best-iterate tracking across restarts.
     """
-    bs = images.size(0)
-    device = images.device
+    n_iter = max(int(n_iter), 2)
     x_orig = images.clone().detach()
+    bs = x_orig.size(0)
+    dev = x_orig.device
+    ckpts = set(_apgd_checkpoints(n_iter))
+    best_x = x_orig.clone()
+    best_l = torch.full((bs,), -float("inf"), device=dev)
+    lg = lambda x: _loss_and_grad(model, x, labels, masks, mode, objective, top_k)  # noqa: E731
 
-    # Build checkpoint schedule
-    w_schedule = [0]
-    p_prev2, p_prev1 = 0.0, 0.22
-    w_schedule.append(int(p_prev1 * n_iter))
-    while w_schedule[-1] < n_iter:
-        delta = max(p_prev1 - p_prev2 - 0.03, 0.06)
-        p_next = p_prev1 + delta
-        w_schedule.append(int(p_next * n_iter))
-        p_prev2, p_prev1 = p_prev1, p_next
+    with _ModeGuard(model):
+        for _ in range(max(int(n_restarts), 1)):
+            x = _random_init(x_orig, epsilon, norm)
+            eta = torch.full((bs, 1, 1, 1), 2.0 * epsilon, device=dev)
+            l, g = lg(x)
+            xb, lb, gb = x.clone(), l.clone(), g.clone()
 
-    best_x_adv = x_orig.clone()
-    best_loss = torch.full((bs,), -float('inf'), device=device)
+            x_prev = x.clone()
+            x = _project(_step(x, g, eta, norm), x_orig, epsilon, norm)
+            l_new, g = lg(x)
+            count = (l_new > l).float()
+            better = l_new > lb
+            xb[better], lb[better], gb[better] = x[better], l_new[better], g[better]
+            l = l_new
+            eta_ckpt, lb_ckpt, k_last = eta.clone(), lb.clone(), 1
 
-    was_training = model.training
-    model.eval()
+            for k in range(1, n_iter - 1):
+                z = _project(_step(x, g, eta, norm), x_orig, epsilon, norm)
+                x_new = _project(x + alpha * (z - x) + (1.0 - alpha) * (x - x_prev), x_orig, epsilon, norm)
+                l_new, g_new = lg(x_new)
+                count += (l_new > l).float()
+                better = l_new > lb
+                xb[better], lb[better], gb[better] = x_new[better], l_new[better], g_new[better]
+                x_prev, x, l, g = x, x_new, l_new, g_new
 
-    for restart in range(n_restarts):
-        if restart > 0:
-            delta = torch.empty_like(images).uniform_(-epsilon, epsilon)
-            x_k = torch.clamp(x_orig + delta, 0.0, 1.0).detach()
-        else:
-            x_k = x_orig.clone().detach()
+                if (k + 1) in ckpts:
+                    h = (k + 1) - k_last
+                    cond1 = count < rho * h
+                    cond2 = (eta.view(-1) == eta_ckpt.view(-1)) & (lb == lb_ckpt)
+                    reduce = cond1 | cond2
+                    if reduce.any():
+                        eta[reduce] = eta[reduce] / 2.0
+                        x[reduce], g[reduce], l[reduce] = xb[reduce], gb[reduce], lb[reduce]
+                        x_prev[reduce] = x[reduce]
+                    count.zero_()
+                    eta_ckpt, lb_ckpt, k_last = eta.clone(), lb.clone(), k + 1
 
-        eta = torch.full((bs, 1, 1, 1), 2.0 * epsilon, device=device)
-        improvement = torch.zeros(bs, device=device, dtype=torch.int32)
-        x_prev = x_k.clone()
-        ckpt_ptr = 1
+            improved = lb > best_l
+            best_x[improved], best_l[improved] = xb[improved], lb[improved]
+    return best_x.detach()
 
-        with torch.no_grad():
-            f_max = compute_attack_loss(model, x_k, labels, masks, mode=mode)
-            if not isinstance(f_max, torch.Tensor) or f_max.dim() == 0:
-                f_max = torch.full((bs,), float(f_max), device=device)
 
-        prev_eta = eta.clone()
-        prev_f_max = f_max.clone()
-        x_max = x_k.clone()
+# ─────────────────────────────── Square (black-box) ───────────────────────────────
 
-        for k in range(1, n_iter):
-            x_k.requires_grad = True
-            loss_scalar = compute_attack_loss(model, x_k, labels, masks, mode=mode)
-            grad = torch.autograd.grad(loss_scalar, x_k)[0].detach()
+def _square_p(p_init: float, it: int, n_queries: int) -> float:
+    it = int(it / n_queries * 10000)
+    for bound, div in ((10, 1), (50, 2), (200, 4), (500, 8), (1000, 16), (2000, 32),
+                       (4000, 64), (6000, 128), (8000, 256)):
+        if it <= bound:
+            return p_init / div
+    return p_init / 512
 
-            # Gradient step + momentum
-            if norm == "linf":
-                z_next = project_linf(x_k + eta * grad.sign(), x_orig, epsilon)
-                x_next = project_linf(x_k + alpha * (z_next - x_k) + (1 - alpha) * (x_k - x_prev), x_orig, epsilon).detach()
-            elif norm == "l2":
-                norm_grad = torch.norm(grad.view(grad.size(0), -1), p=2, dim=1).view(-1, 1, 1, 1) + 1e-12
-                z_next = project_l2(x_k + eta * (grad / norm_grad), x_orig, epsilon)
-                x_next = project_l2(x_k + alpha * (z_next - x_k) + (1 - alpha) * (x_k - x_prev), x_orig, epsilon).detach()
-            else:  # l1
-                z_next = project_l1(x_k + eta * grad.sign(), x_orig, epsilon)
-                x_next = project_l1(x_k + alpha * (z_next - x_k) + (1 - alpha) * (x_k - x_prev), x_orig, epsilon).detach()
 
-            with torch.no_grad():
-                f_curr = compute_attack_loss(model, x_next, labels, masks, mode=mode)
-                if not isinstance(f_curr, torch.Tensor) or f_curr.dim() == 0:
-                    f_curr = torch.full((bs,), float(f_curr), device=device)
+@torch.no_grad()
+def generate_square_adversarial(model: torch.nn.Module,
+                                images: torch.Tensor,
+                                labels: Optional[torch.Tensor] = None,
+                                masks: Optional[torch.Tensor] = None,
+                                epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                                n_queries: int = 5000,
+                                p_init: float = 0.05,
+                                mode: str = DEFAULT_CONFIG["mode"],
+                                objective: str = "legacy",
+                                top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> torch.Tensor:
+    """
+    Square Attack, L_inf (Andriushchenko et al., 2020). Gradient-free; used as a
+    gradient-masking check. Maximizes the same per-sample objective as the white-box attacks.
+    """
+    x_orig = images.clone().detach()
+    bs, c, h, w = x_orig.shape
+    dev = x_orig.device
+    obj = lambda x: attack_objective(model(x), labels, masks, objective, mode, top_k)  # noqa: E731
 
-            better = f_curr > f_max
-            x_max[better] = x_next[better]
-            f_max[better] = f_curr[better]
-            improvement += better.to(torch.int32)
+    with _ModeGuard(model):
+        stripes = epsilon * torch.randint(0, 2, (bs, c, 1, w), device=dev).float().mul_(2).sub_(1)
+        delta = stripes.expand(bs, c, h, w).clone()
+        l_best = obj(torch.clamp(x_orig + delta, 0.0, 1.0))
+        rows = torch.arange(h, device=dev).view(1, h, 1)
+        cols = torch.arange(w, device=dev).view(1, 1, w)
+        for i in range(1, n_queries):
+            p = _square_p(p_init, i, n_queries)
+            s = int(min(max(round(math.sqrt(p * h * w)), 1), h - 1))
+            r0 = torch.randint(0, h - s + 1, (bs, 1, 1), device=dev)
+            c0 = torch.randint(0, w - s + 1, (bs, 1, 1), device=dev)
+            win = ((rows >= r0) & (rows < r0 + s) & (cols >= c0) & (cols < c0 + s)).unsqueeze(1)
+            vals = epsilon * torch.randint(0, 2, (bs, c, 1, 1), device=dev).float().mul_(2).sub_(1)
+            cand = torch.where(win, vals.expand(bs, c, h, w), delta)
+            l_new = obj(torch.clamp(x_orig + cand, 0.0, 1.0))
+            better = l_new > l_best
+            delta[better] = cand[better]
+            l_best = torch.where(better, l_new, l_best)
+    return torch.clamp(x_orig + delta, 0.0, 1.0).detach()
 
-            # Adaptive halving check
-            if ckpt_ptr < len(w_schedule) and k == w_schedule[ckpt_ptr]:
-                interval = w_schedule[ckpt_ptr] - w_schedule[ckpt_ptr - 1]
-                cond1 = improvement.float() < (rho * interval)
-                cond2 = (eta == prev_eta).all(dim=(1, 2, 3)) & (f_max == prev_f_max)
-                reduce = cond1 | cond2
-                if reduce.any():
-                    eta[reduce] /= 2.0
-                    x_next[reduce] = x_max[reduce].clone()
-                    x_k[reduce] = x_max[reduce].clone()
-                improvement.zero_()
-                prev_eta = eta.clone()
-                prev_f_max = f_max.clone()
-                ckpt_ptr += 1
 
-            x_prev = x_k.clone()
-            x_k = x_next.clone()
+# ─────────────────────────────── MIM / AE-SAGA ───────────────────────────────
 
-        # Update overall best across restarts
-        improved_restart = f_max > best_loss
-        best_x_adv[improved_restart] = x_max[improved_restart].clone()
-        best_loss[improved_restart] = f_max[improved_restart].clone()
-
-    if was_training:
-        model.train()
-
-    return best_x_adv
+def generate_mim_adversarial(model: torch.nn.Module,
+                             images: torch.Tensor,
+                             labels: Optional[torch.Tensor] = None,
+                             masks: Optional[torch.Tensor] = None,
+                             epsilon: float = DEFAULT_CONFIG["epsilon_test"],
+                             steps: int = DEFAULT_CONFIG["step_test"],
+                             decay: float = 0.5,
+                             mode: str = DEFAULT_CONFIG["mode"],
+                             objective: str = "legacy",
+                             top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> torch.Tensor:
+    """Momentum Iterative Method (MIM)."""
+    step_size = epsilon / max(steps, 1)
+    x_orig = images.clone().detach()
+    x_adv = x_orig.clone()
+    velocity = torch.zeros_like(images)
+    with _ModeGuard(model):
+        for _ in range(steps):
+            _, grad = _loss_and_grad(model, x_adv, labels, masks, mode, objective, top_k)
+            l1 = grad.abs().flatten(1).sum(1).view(-1, 1, 1, 1) + 1e-12
+            velocity = decay * velocity + grad / l1
+            x_adv = project_linf(x_adv + step_size * velocity.sign(), x_orig, epsilon).detach()
+    return x_adv
 
 
 def generate_ae_saga_adversarial(models: List[torch.nn.Module],
@@ -277,38 +383,28 @@ def generate_ae_saga_adversarial(models: List[torch.nn.Module],
                                  epsilon: float = DEFAULT_CONFIG["epsilon_test"],
                                  steps: int = DEFAULT_CONFIG["step_test"],
                                  decay: float = 0.5,
-                                 mode: str = DEFAULT_CONFIG["mode"]) -> torch.Tensor:
+                                 mode: str = DEFAULT_CONFIG["mode"],
+                                 objective: str = "legacy",
+                                 top_k: int = DEFAULT_CONFIG["top_k_patch"],
+                                 weights: Optional[List[float]] = None) -> torch.Tensor:
     """
-    Adversarial Ensemble Self-Attention Gradient Attack (AE-SAGA)
-    Jointly optimizes perturbations to defeat a mixed pool of defense experts.
+    Momentum attack on a (weighted) average of the experts' objectives. With `weights`
+    set to a defender's mixed strategy p*, this is the expectation-over-strategy attacker.
     """
     x_orig = images.clone().detach()
-    x_adv = x_orig.clone().detach()
+    x_adv = x_orig.clone()
     velocity = torch.zeros_like(images)
-    step_size = epsilon / steps
-
-    was_training = [m.training for m in models]
-    for m in models:
-        m.eval()
-
-    for _ in range(steps):
-        x_adv.requires_grad = True
-        total_loss = 0.0
-        for m in models:
-            total_loss = total_loss + compute_attack_loss(m, x_adv, labels, masks, mode=mode)
-        total_loss = total_loss / len(models)
-
-        grad = torch.autograd.grad(total_loss, x_adv)[0].detach()
-
-        # Momentum accumulation
-        l1_norm = torch.norm(grad.view(grad.size(0), -1), p=1, dim=1).view(-1, 1, 1, 1) + 1e-12
-        velocity = decay * velocity + (grad / l1_norm)
-
-        x_next = x_adv + step_size * velocity.sign()
-        x_adv = project_linf(x_next, x_orig, epsilon).detach()
-
-    for m, tr in zip(models, was_training):
-        if tr:
-            m.train()
-
+    step_size = epsilon / max(steps, 1)
+    weights = weights or [1.0 / len(models)] * len(models)
+    with _ModeGuard(list(models)):
+        for _ in range(steps):
+            x = x_adv.clone().requires_grad_(True)
+            total = 0.0
+            for m, wgt in zip(models, weights):
+                if wgt > 0:
+                    total = total + wgt * attack_objective(m(x), labels, masks, objective, mode, top_k).sum()
+            grad, = torch.autograd.grad(total, x)
+            l1 = grad.abs().flatten(1).sum(1).view(-1, 1, 1, 1) + 1e-12
+            velocity = decay * velocity + grad / l1
+            x_adv = project_linf(x_adv + step_size * velocity.sign(), x_orig, epsilon).detach()
     return x_adv

@@ -1,295 +1,331 @@
 #!/usr/bin/env python3
 """
-Adversarial Robustness Evaluation CLI: PatchGuard-Aligned Benchmark
-===================================================================
-Evaluates model robustness under test-time adversarial attacks, mirroring
-the exact evaluation protocol in PatchGuard (Nafez et al., CVPR 2025):
-  - L_inf PGD Attack with epsilon = 8/255
-  - Patch-level adversarial loss (PatchAttackLoss): maximizes false alarms on
-    normal regions while suppressing anomaly scores on genuine defect regions.
-  - Image-level AUROC (Top-k patch pooling, k=5) & Pixel-level AUROC.
-  - Compares Clean vs. Adversarial performance across all target classes.
+Adversarial Robustness Evaluation (threat-aligned)
+==================================================
+Image AUROC is reported under the DETECTION attack (on the reported score, mean top-k
+patch logits). Pixel AUROC is reported under PatchGuard's FLIP (localization) attack.
+Optionally the image head is evaluated under the HEAD attack.
 
-Usage:
-    python run_eval_adv.py --dataset visa --class_name candle --model_name dino --steps 20
-    python run_eval_adv.py --dataset visa --class_name all --model_name dino --steps 20
-    python run_eval_adv.py --dataset visa --class_name all --model_name wrn --steps 20
+Protocols
+  pg     : exact PatchGuard protocol -- no random start, alpha = 2.5*eps/T, last iterate.
+  strong : random start, alpha = --step_size (default 2/255), --restarts R, per-sample best iterate.
+
+Attacks: pgd, apgd, square (black-box). A per-sample worst case across all requested
+attacks is also reported ("worst").
+
+Checkpoint sources (exactly one):
+  --run_name NAME [--which last|ema]  -> checkpoints/runs/NAME/<dataset>_<cls>/<which>.pth (requires DONE)
+  --baseline patchguard               -> checkpoints/baselines/patchguard/patchguard_<dataset>_<cls>.pth
+  --checkpoint_template PATH          -> explicit path with '{cls}' and '{dataset}' placeholders
+  (legacy) --model_name M --checkpoint_type last -> checkpoints/M/<dataset>_<cls>_last.pth,
+                                         refused if modified < 15 min ago (may still be training)
+
+Examples
+  python run_eval_adv.py --run_name v0_noreg --classes capsules fryum --protocol strong --steps 100 --restarts 2
+  python run_eval_adv.py --baseline patchguard --class_name all --protocol pg --steps 1000
+  python run_eval_adv.py --run_name dev_R2 --class_name all --attacks pgd apgd square --square_classes capsules
 """
 
+import argparse
+import hashlib
+import json
 import os
 import sys
 import time
-import argparse
 import traceback
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, List
 
-import torch
 import numpy as np
-from sklearn.metrics import roc_curve
+import torch
+from sklearn.metrics import roc_auc_score
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from configs.default_config import add_common_cli_arguments, parse_and_merge_config, DEFAULT_CONFIG
-from datasets.utils import get_dataloader, patchify, label_patch, get_auc
-from models.model_wrapper import get_model
-from attacks.attack_suite import generate_pgd_adversarial
-from utils import resolve_target_classes, cleanup_gpu, setup_logger
+from configs.default_config import add_common_cli_arguments, parse_and_merge_config, DEFAULT_CONFIG  # noqa: E402
+from datasets.utils import get_dataloader, patchify, label_patch, get_auc  # noqa: E402
+from models.model_wrapper import get_model  # noqa: E402
+from models.model_utils import PATCHGUARD_KEY_MAP, PATCHGUARD_ALLOW_MISSING  # noqa: E402
+from attacks.attack_suite import (  # noqa: E402
+    attack_objective, generate_pgd_adversarial, generate_apgd_adversarial, generate_square_adversarial,
+)
+from utils import resolve_target_classes, cleanup_gpu, setup_logger  # noqa: E402
+
+# Which metric each objective's attack is reported for.
+OBJECTIVE_METRIC = {"detection": "image_auroc", "flip": "pixel_auroc", "head": "head_auroc"}
 
 
-def evaluate_model_clean_and_adv(model,
-                                 test_loader,
-                                 device: str,
-                                 epsilon: float = 8.0 / 255.0,
-                                 steps: int = 20,
-                                 step_size: float = None,
-                                 top_k: int = 5,
-                                 patch_size: int = 14,
-                                 mode: str = "both") -> Dict[str, float]:
-    """
-    Evaluates both clean and adversarial performance across a test DataLoader.
-    Generates PatchGuard-aligned PGD-Linf perturbations using PatchAttackLoss.
-    """
+def file_fingerprint(path: str) -> Dict[str, str]:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return {"path": path, "sha256": h.hexdigest()[:16],
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))}
+
+
+def resolve_checkpoint(args, dataset: str, cls: str, logger) -> Dict:
+    root = Path(args.checkpoint_dir)
+    if args.run_name:
+        run_dir = root / "runs" / args.run_name / f"{dataset}_{cls}"
+        if not (run_dir / "DONE").exists():
+            raise FileNotFoundError(f"{run_dir} has no DONE marker (training unfinished or missing)")
+        ckpt = run_dir / f"{args.which}.pth"
+        return {"path": str(ckpt), "kind": "ours"}
+    if args.baseline == "patchguard":
+        ckpt = root / "baselines" / "patchguard" / f"patchguard_{dataset}_{cls}.pth"
+        return {"path": str(ckpt), "kind": "patchguard"}
+    if args.checkpoint_template:
+        return {"path": args.checkpoint_template.format(cls=cls, dataset=dataset), "kind": "ours"}
+    ckpt = root / args.model_name / f"{dataset}_{cls}_{args.checkpoint_type}.pth"
+    if ckpt.exists() and (time.time() - ckpt.stat().st_mtime) < 15 * 60 and not args.allow_fresh:
+        raise RuntimeError(f"{ckpt} was modified < 15 min ago; it may still be training (use --allow_fresh)")
+    logger.warning(f"  Legacy checkpoint path {ckpt}: prefer --run_name with a DONE marker.")
+    return {"path": str(ckpt), "kind": "ours"}
+
+
+def build_model(args, config, ckpt: Dict, device: str):
+    is_pg = ckpt["kind"] == "patchguard"
+    model = get_model(
+        model_name="dino" if is_pg else args.model_name,
+        training_type=config.get("training_type", DEFAULT_CONFIG["training_type"]),
+        mode="both", num_classes=2, image_size=config["image_size"], device=device,
+        checkpoint_path=ckpt["path"],
+        pretrained=False if (is_pg or args.model_name == "dino") else config.get("pretrained", True),
+        strict=True,
+        key_map=PATCHGUARD_KEY_MAP if is_pg else None,
+        allow_missing=PATCHGUARD_ALLOW_MISSING if is_pg else (),
+    )
     model.eval()
-    patches_per_side = getattr(model, "patches_per_side", 16)
-    step_size = step_size or (2.5 * epsilon / max(steps, 1))
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model
 
-    clean_scores, adv_scores = [], []
-    clean_logits_list, adv_logits_list = [], []
-    all_labels, all_masks = [], []
 
-    for batch in test_loader:
-        clean_images = batch[0].to(device)
-        labels = batch[1].to(device)
-        masks = batch[2].to(device)
+def run_attack(model, name: str, x, y, pm, objective: str, args):
+    eps = args.epsilon
+    if name == "pgd":
+        if args.protocol == "pg":
+            return generate_pgd_adversarial(model, x, y, pm, epsilon=eps, steps=args.steps,
+                                            step_size=2.5 * eps / args.steps, mode="both",
+                                            random_start=False, objective=objective,
+                                            restarts=1, track_best=False, top_k=args.top_k_patch)
+        return generate_pgd_adversarial(model, x, y, pm, epsilon=eps, steps=args.steps,
+                                        step_size=args.attack_step_size, mode="both",
+                                        random_start=True, objective=objective, restarts=args.restarts,
+                                        track_best=True, top_k=args.top_k_patch)
+    if name == "apgd":
+        return generate_apgd_adversarial(model, x, y, pm, epsilon=eps, n_iter=args.apgd_iters,
+                                         n_restarts=args.restarts, mode="both", objective=objective,
+                                         top_k=args.top_k_patch)
+    if name == "square":
+        return generate_square_adversarial(model, x, y, pm, epsilon=eps, n_queries=args.square_queries,
+                                           mode="both", objective=objective, top_k=args.top_k_patch)
+    raise ValueError(name)
 
-        # Convert pixel masks to patch masks for PatchAttackLoss
-        if masks.dim() == 3:
-            mask_4d = masks.unsqueeze(1)
-        else:
-            mask_4d = masks
-        patch_masks = label_patch(patchify(mask_4d, patch_size=patch_size)).to(device)
 
-        # 1. Clean forward pass
+def metrics_from(scores: List[torch.Tensor], logits: List[torch.Tensor], labels, masks, args) -> Dict[str, float]:
+    img, pix = get_auc(scores, labels, masks, patches_per_side=16, sigma=args.sigma,
+                       radius=args.radius, top_k=args.top_k_patch)
+    out = {"image_auroc": round(img * 100, 2), "pixel_auroc": round(pix * 100, 2)}
+    if logits and logits[0] is not None:
+        z = torch.cat(logits)
+        yy = torch.cat(labels).view(-1).numpy()
+        out["head_auroc"] = round(float(roc_auc_score(yy, (z[:, 1] - z[:, 0]).numpy())) * 100, 2)
+    return out
+
+
+def evaluate_class(model, loader, args, has_head: bool, attacks: List[str], device: str, logger) -> Dict:
+    objectives = [o for o in args.objectives if o != "head" or has_head]
+    labels_all, masks_all = [], []
+    clean = {"s": [], "z": []}
+    # adv[(attack, objective)] and worst[objective] hold per-batch scores/logits
+    adv = {(a, o): {"s": [], "z": [], "obj": []} for a in attacks for o in objectives}
+    worst = {o: {"s": [], "z": []} for o in objectives}
+    flags = []
+
+    for bi, batch in enumerate(loader):
+        x, y, m = batch[0].to(device), batch[1].to(device), batch[2].to(device)
+        pm = label_patch(patchify(m.unsqueeze(1), patch_size=args.patch_size)).to(device)
         with torch.no_grad():
-            out_clean = model(clean_images)
-            if isinstance(out_clean, tuple):
-                l_c, s_c = out_clean
-            elif mode == "image":
-                l_c, s_c = out_clean, None
-            else:
-                l_c, s_c = None, out_clean
+            z, s = model(x)
+        clean["s"].append(s.float().cpu()); clean["z"].append(z.float().cpu() if has_head else None)
+        labels_all.append(y.cpu()); masks_all.append(m.cpu())
 
-            if l_c is not None:
-                clean_logits_list.append(l_c.cpu())
-            if s_c is not None:
-                clean_scores.append(s_c.cpu())
+        for o in objectives:
+            best_obj = None
+            best_s, best_z = None, None
+            for a in attacks:
+                xa = run_attack(model, a, x, y, pm, o, args)
+                linf = (xa - x).abs().max().item()
+                if linf > args.epsilon + 1e-5:
+                    flags.append(f"{a}/{o}: |delta|_inf={linf * 255:.3f}/255 exceeds eps")
+                with torch.no_grad():
+                    za, sa = model(xa)
+                    ov = attack_objective((za, sa), y, pm, o, "both", args.top_k_patch)
+                rec = adv[(a, o)]
+                rec["s"].append(sa.float().cpu()); rec["z"].append(za.float().cpu() if has_head else None)
+                rec["obj"].append(ov.cpu())
+                if best_obj is None:
+                    best_obj, best_s, best_z = ov.clone(), sa.clone(), za.clone()
+                else:
+                    better = ov > best_obj
+                    best_obj = torch.where(better, ov, best_obj)
+                    best_s[better], best_z[better] = sa[better], za[better]
+            worst[o]["s"].append(best_s.float().cpu())
+            worst[o]["z"].append(best_z.float().cpu() if has_head else None)
+        if args.max_batches and bi + 1 >= args.max_batches:
+            break
 
-        # 2. Generate Adversarial Perturbation (PatchGuard PGD-Linf)
-        adv_images = generate_pgd_adversarial(
-            model=model,
-            images=clean_images,
-            labels=labels,
-            masks=patch_masks,
-            epsilon=epsilon,
-            steps=steps,
-            step_size=step_size,
-            mode=mode,
-            norm="linf",
-            random_start=True
-        )
-
-        # 3. Adversarial forward pass
-        with torch.no_grad():
-            out_adv = model(adv_images)
-            if isinstance(out_adv, tuple):
-                l_a, s_a = out_adv
-            elif mode == "image":
-                l_a, s_a = out_adv, None
-            else:
-                l_a, s_a = None, out_adv
-
-            if l_a is not None:
-                adv_logits_list.append(l_a.cpu())
-            if s_a is not None:
-                adv_scores.append(s_a.cpu())
-
-        all_labels.append(labels.cpu())
-        all_masks.append(masks.cpu())
-
-    metrics: Dict[str, float] = {}
-
-    # Calculate AUROC metrics
-    if len(clean_scores) > 0:
-        c_img_auc, c_pix_auc = get_auc(clean_scores, all_labels, all_masks, patches_per_side=patches_per_side, top_k=top_k)
-        a_img_auc, a_pix_auc = get_auc(adv_scores, all_labels, all_masks, patches_per_side=patches_per_side, top_k=top_k)
-
-        metrics["clean_image_auroc"] = round(c_img_auc * 100.0, 2)
-        metrics["clean_pixel_auroc"] = round(c_pix_auc * 100.0, 2)
-        metrics["adv_image_auroc"] = round(a_img_auc * 100.0, 2)
-        metrics["adv_pixel_auroc"] = round(a_pix_auc * 100.0, 2)
-
-        # Top-k classification accuracy
-        labels_cat = torch.cat(all_labels, dim=0).view(-1).numpy()
-        c_scores_cat = torch.cat(clean_scores, dim=0)
-        a_scores_cat = torch.cat(adv_scores, dim=0)
-
-        k_act = min(top_k, c_scores_cat.shape[1])
-        c_topk_scores = torch.mean(torch.topk(c_scores_cat, k=k_act, dim=1)[0], dim=1).numpy()
-        a_topk_scores = torch.mean(torch.topk(a_scores_cat, k=k_act, dim=1)[0], dim=1).numpy()
-
-        fpr_c, tpr_c, thresh_c = roc_curve(labels_cat, c_topk_scores)
-        opt_idx = int(np.argmax(tpr_c - fpr_c))
-        opt_th = float(thresh_c[opt_idx])
-
-        c_topk_pred = (c_topk_scores >= opt_th).astype(int)
-        a_topk_pred = (a_topk_scores >= opt_th).astype(int)
-
-        metrics["clean_topk_acc"] = round(float(np.mean(c_topk_pred == labels_cat) * 100.0), 2)
-        metrics["adv_topk_acc"] = round(float(np.mean(a_topk_pred == labels_cat) * 100.0), 2)
-
-    return metrics
+    res = {"clean": metrics_from(clean["s"], clean["z"] if has_head else [], labels_all, masks_all, args),
+           "attacks": {}, "headline": {}, "flags": flags}
+    for (a, o), rec in adv.items():
+        mt = metrics_from(rec["s"], rec["z"] if has_head else [], labels_all, masks_all, args)
+        mt["mean_objective"] = round(float(torch.cat(rec["obj"]).mean()), 4)
+        res["attacks"][f"{a}/{o}"] = mt
+    for o, rec in worst.items():
+        mt = metrics_from(rec["s"], rec["z"] if has_head else [], labels_all, masks_all, args)
+        res["attacks"][f"worst/{o}"] = mt
+        key = OBJECTIVE_METRIC[o]
+        res["headline"][key] = mt[key]
+    for key, val in res["headline"].items():
+        if val > res["clean"].get(key, 100.0) + 0.5:
+            res["flags"].append(f"{key}: adversarial {val} > clean {res['clean'][key]} (attack failure?)")
+    return res
 
 
-def run_adversarial_evaluation(args):
-    config = parse_and_merge_config(args)
-    dataset_name = config.get("dataset", DEFAULT_CONFIG["dataset"]).lower()
-    model_name = config.get("model_name", DEFAULT_CONFIG["model_name"]).lower()
-    training_type = config.get("training_type", DEFAULT_CONFIG["training_type"]).lower()
-    image_size = config.get("image_size", DEFAULT_CONFIG["image_size"])
-    test_batch_size = config.get("test_batch_size", DEFAULT_CONFIG["test_batch_size"])
-    device = config.get("device", DEFAULT_CONFIG["device"])
-    checkpoint_dir = config.get("checkpoint_dir", DEFAULT_CONFIG["checkpoint_dir"])
-    checkpoint_type = getattr(args, "checkpoint_type", "last").lower()
-    epsilon = getattr(args, "epsilon", 8.0 / 255.0)
-    steps = getattr(args, "steps", 20)
-    step_size = getattr(args, "step_size", None)
-    default_ss = DEFAULT_CONFIG.get("step_size", 2.0 / 255.0)
-    if step_size is None or (abs(step_size - default_ss) < 1e-7 and steps != 20):
-        step_size = (2.5 * epsilon) / max(steps, 1)
-    patch_size = config.get("patch_size", DEFAULT_CONFIG["patch_size"])
-    top_k = config.get("top_k_patch", DEFAULT_CONFIG["top_k_patch"])
-
-    logger = setup_logger("adv_eval", log_file=getattr(args, "log_file", None))
-    target_classes = resolve_target_classes(config, getattr(args, "classes", None))
-
-    eps_str = f"{epsilon * 255:.1f}/255"
-
-    logger.info("=" * 80)
-    logger.info("ADVERSARIAL BENCHMARK EVALUATION")
-    logger.info(f"Dataset: {dataset_name.upper()} | Model: {model_name.upper()} ({training_type.upper()}) | Device: {device}")
-    logger.info(f"Attack: PGD-Linf | Epsilon: {eps_str} | Steps: {steps} | Step Size: {step_size:.6f} ({step_size*255:.3f}/255) | Top-K: {top_k}")
-    logger.info(f"Target Classes ({len(target_classes)}): {target_classes}")
-    logger.info("=" * 80)
-
-    save_dir = os.path.join(checkpoint_dir, model_name)
-    alt_dir = os.path.join(checkpoint_dir, training_type, model_name)
-
-    results: Dict[str, Any] = {
-        "dataset": dataset_name, "model_name": model_name,
-        "training_type": training_type, "checkpoint_type": checkpoint_type,
-        "epsilon": eps_str, "steps": steps, "top_k": top_k,
-        "classes": {}, "mean": {}
-    }
-
-    start_eval_time = time.time()
-
-    for idx, cls in enumerate(target_classes, start=1):
-        logger.info(f"\n[{idx}/{len(target_classes)}] Evaluating class: {cls.upper()}")
-
-        try:
-            _, test_loader = get_dataloader(
-                dataset_name=dataset_name, class_name=cls,
-                data_dir=config.get("data_dir", DEFAULT_CONFIG["data_dir"]), image_size=image_size,
-                test_batch_size=test_batch_size, num_workers=config.get("num_workers", DEFAULT_CONFIG["num_workers"]),
-                seed=config.get("seed", DEFAULT_CONFIG["seed"]), max_samples=config.get("samples", DEFAULT_CONFIG["samples"])
-            )
-            logger.info(f"  Test samples loaded: {len(test_loader.dataset)}")
-        except Exception as e:
-            logger.error(f"  Failed to load test dataset for '{cls}': {e}")
-            continue
-
-        ckpt_path = os.path.join(save_dir, f"{dataset_name}_{cls}_{checkpoint_type}.pth")
-        if not os.path.exists(ckpt_path):
-            alt_path = os.path.join(alt_dir, f"{dataset_name}_{cls}_{checkpoint_type}.pth")
-            if os.path.exists(alt_path):
-                ckpt_path = alt_path
-            else:
-                logger.warning(f"  Checkpoint not found: {ckpt_path}. Skipping.")
-                continue
-
-        try:
-            model = get_model(
-                model_name=model_name, training_type=training_type,
-                mode="both", num_classes=config.get("num_classes", DEFAULT_CONFIG["num_classes"]),
-                image_size=image_size, device=device, checkpoint_path=ckpt_path,
-                pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-                triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
-            )
-
-            t0 = time.time()
-            metrics = evaluate_model_clean_and_adv(
-                model=model, test_loader=test_loader, device=device,
-                epsilon=epsilon, steps=steps, step_size=step_size,
-                top_k=top_k, patch_size=patch_size, mode="both"
-            )
-            dur = time.time() - t0
-
-            results["classes"][cls] = metrics
-            logger.info(
-                f"  [{cls.upper()}] "
-                f"Clean Img AUC: {metrics.get('clean_image_auroc', 0):6.2f}% | Adv Img AUC: {metrics.get('adv_image_auroc', 0):6.2f}% | "
-                f"Clean Pix AUC: {metrics.get('clean_pixel_auroc', 0):6.2f}% | Adv Pix AUC: {metrics.get('adv_pixel_auroc', 0):6.2f}% | "
-                f"Clean Acc: {metrics.get('clean_topk_acc', 0):6.2f}% | Adv Acc: {metrics.get('adv_topk_acc', 0):6.2f}% ({dur:.1f}s)"
-            )
-
-            del model
-            cleanup_gpu()
-
-        except Exception as e:
-            logger.error(f"  Error evaluating '{cls}': {e}")
-            logger.error(traceback.format_exc())
-
-    # Aggregate mean metrics
-    logger.info("\n" + "=" * 80)
-    logger.info("AGGREGATE BENCHMARK RESULTS")
-
-    metric_keys = ["clean_image_auroc", "adv_image_auroc", "clean_pixel_auroc", "adv_pixel_auroc", "clean_topk_acc", "adv_topk_acc"]
-    class_metrics = [results["classes"][c] for c in results["classes"] if "clean_image_auroc" in results["classes"][c]]
-
-    if class_metrics:
-        mean_metrics = {k: round(float(np.mean([m.get(k, 0) for m in class_metrics])), 2) for k in metric_keys}
-        mean_metrics["count"] = len(class_metrics)
-        results["mean"] = mean_metrics
-
-        d_img_m = mean_metrics['adv_image_auroc'] - mean_metrics['clean_image_auroc']
-        d_pix_m = mean_metrics['adv_pixel_auroc'] - mean_metrics['clean_pixel_auroc']
-
-        logger.info(
-            f"MEAN ({len(class_metrics)} classes): "
-            f"Clean Img: {mean_metrics['clean_image_auroc']:6.2f}% -> Adv Img: {mean_metrics['adv_image_auroc']:6.2f}% ({d_img_m:+.2f}%) | "
-            f"Clean Pix: {mean_metrics['clean_pixel_auroc']:6.2f}% -> Adv Pix: {mean_metrics['adv_pixel_auroc']:6.2f}% ({d_pix_m:+.2f}%)"
-        )
-
-    total_eval_time = time.time() - start_eval_time
-    logger.info(f"\nAdversarial evaluation finished in {total_eval_time:.1f}s ({total_eval_time / 60:.2f} mins).")
-
-    logger.info("=" * 80 + "\n")
-    return results
+def monotonic_check(model, loader, args, device: str) -> Dict:
+    """On the first `--check_images` test images: the detection objective must not decrease
+    when the PGD budget grows from T1 to T2 steps (same protocol)."""
+    xs, ys, ms = [], [], []
+    for batch in loader:
+        xs.append(batch[0]); ys.append(batch[1]); ms.append(batch[2])
+        if sum(len(t) for t in xs) >= args.check_images:
+            break
+    x = torch.cat(xs)[:args.check_images].to(device)
+    y = torch.cat(ys)[:args.check_images].to(device)
+    m = torch.cat(ms)[:args.check_images].to(device)
+    pm = label_patch(patchify(m.unsqueeze(1), patch_size=args.patch_size)).to(device)
+    out = {}
+    for T in args.check_steps:
+        vals = []
+        for i in range(0, len(x), args.test_batch_size):
+            sl = slice(i, i + args.test_batch_size)
+            xa = generate_pgd_adversarial(model, x[sl], y[sl], pm[sl], epsilon=args.epsilon, steps=T,
+                                          step_size=2.5 * args.epsilon / T, mode="both", random_start=False,
+                                          objective="detection", top_k=args.top_k_patch)
+            with torch.no_grad():
+                vals.append(attack_objective(model(xa), y[sl], pm[sl], "detection", "both", args.top_k_patch).cpu())
+        out[str(T)] = round(float(torch.cat(vals).mean()), 4)
+    t = [out[str(T)] for T in args.check_steps]
+    out["ok"] = all(b >= a - 1e-3 for a, b in zip(t, t[1:]))
+    return out
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate Clean and Adversarial AUROC Aligned with PatchGuard")
-    parser = add_common_cli_arguments(parser)
-    parser.add_argument("--checkpoint_type", type=str, default="last", choices=["wa", "last"],
-                        help="Checkpoint variant to evaluate.")
-    parser.add_argument("--epsilon", type=float, default=8.0 / 255.0, help="Perturbation budget (default: 8/255).")
-    parser.add_argument("--steps", type=int, default=20, help="Number of PGD attack iterations.")
-    parser.add_argument("--log_file", type=str, default=None)
-    args = parser.parse_args()
-    run_adversarial_evaluation(args)
+    ap = argparse.ArgumentParser(description="Threat-aligned adversarial evaluation (detection + flip attacks)")
+    ap = add_common_cli_arguments(ap)
+    src = ap.add_argument_group("checkpoint source")
+    src.add_argument("--run_name", type=str, default=None)
+    src.add_argument("--which", type=str, default="last", choices=["last", "ema"])
+    src.add_argument("--baseline", type=str, default=None, choices=["patchguard"])
+    src.add_argument("--checkpoint_template", type=str, default=None)
+    src.add_argument("--checkpoint_type", type=str, default="last", choices=["wa", "last"])
+    src.add_argument("--allow_fresh", action="store_true")
+    atk = ap.add_argument_group("attack")
+    atk.add_argument("--protocol", type=str, default="strong", choices=["pg", "strong"])
+    atk.add_argument("--attacks", nargs="+", default=["pgd"], choices=["pgd", "apgd", "square"])
+    atk.add_argument("--objectives", nargs="+", default=["detection", "flip"], choices=["detection", "flip", "head"])
+    atk.add_argument("--epsilon", type=float, default=8.0 / 255.0)
+    atk.add_argument("--steps", type=int, default=100)
+    atk.add_argument("--attack_step_size", type=float, default=2.0 / 255.0, help="strong protocol step size")
+    atk.add_argument("--restarts", type=int, default=1)
+    atk.add_argument("--apgd_iters", type=int, default=100)
+    atk.add_argument("--square_queries", type=int, default=5000)
+    atk.add_argument("--square_classes", nargs="*", default=None,
+                     help="Run Square only on these classes (it is expensive). Default: all.")
+    met = ap.add_argument_group("metrics & checks")
+    met.add_argument("--sigma", type=int, default=4)
+    met.add_argument("--radius", type=int, default=5)
+    met.add_argument("--max_batches", type=int, default=0, help="debug: limit test batches per class")
+    met.add_argument("--monotonic_check", action="store_true")
+    met.add_argument("--check_images", type=int, default=64)
+    met.add_argument("--check_steps", nargs="+", type=int, default=[10, 100])
+    met.add_argument("--tag", type=str, default=None, help="results/<tag>/ output directory name")
+    met.add_argument("--log_file", type=str, default=None)
+    args = ap.parse_args()
+    config = parse_and_merge_config(args)
+    args.model_name = config["model_name"]
+
+    if sum(bool(v) for v in (args.run_name, args.baseline, args.checkpoint_template)) > 1:
+        ap.error("Use only one of --run_name / --baseline / --checkpoint_template")
+
+    device = config["device"]
+    dataset = config["dataset"].lower()
+    src_name = args.run_name or args.baseline or ("template" if args.checkpoint_template else f"legacy_{args.model_name}")
+    tag = args.tag or f"{src_name}_{args.which if args.run_name else ''}_{args.protocol}{args.steps}_{'-'.join(args.attacks)}".replace("__", "_")
+    out_dir = PROJECT_ROOT / "results" / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    logger = setup_logger("adv_eval", log_file=args.log_file or str(out_dir / "eval.log"))
+    classes = resolve_target_classes(config, args.classes)
+
+    eval_cfg = {k: getattr(args, k) for k in ("protocol", "attacks", "objectives", "steps", "attack_step_size",
+                                               "restarts", "apgd_iters", "square_queries", "sigma", "radius",
+                                               "top_k_patch", "max_batches")}
+    eval_cfg["epsilon_255"] = round(args.epsilon * 255, 3)
+    logger.info("=" * 90)
+    logger.info(f"THREAT-ALIGNED ADVERSARIAL EVALUATION | source={src_name} | dataset={dataset} | out={out_dir}")
+    logger.info(f"config={json.dumps(eval_cfg)}")
+    logger.info("=" * 90)
+
+    summary = {}
+    for idx, cls in enumerate(classes, 1):
+        logger.info(f"[{idx}/{len(classes)}] {cls}")
+        try:
+            ckpt = resolve_checkpoint(args, dataset, cls, logger)
+            fp = file_fingerprint(ckpt["path"])
+            logger.info(f"  checkpoint {fp}")
+            _, loader = get_dataloader(dataset, cls, data_dir=config["data_dir"], image_size=config["image_size"],
+                                       train_batch_size=args.test_batch_size, test_batch_size=args.test_batch_size,
+                                       num_workers=config["num_workers"], seed=config["seed"],
+                                       max_samples=config["samples"])
+            model = build_model(args, config, ckpt, device)
+            attacks = [a for a in args.attacks
+                       if a != "square" or args.square_classes is None or cls in args.square_classes]
+            t0 = time.time()
+            torch.manual_seed(config["seed"])
+            res = evaluate_class(model, loader, args, ckpt["kind"] == "ours", attacks, device, logger)
+            if args.monotonic_check:
+                res["monotonic_check"] = monotonic_check(model, loader, args, device)
+                if not res["monotonic_check"]["ok"]:
+                    res["flags"].append(f"objective not monotone in steps: {res['monotonic_check']}")
+            res.update({"class": cls, "checkpoint": fp, "eval_config": eval_cfg, "seconds": round(time.time() - t0, 1)})
+            (out_dir / f"{cls}.json").write_text(json.dumps(res, indent=2))
+            summary[cls] = res
+            h = res["headline"]
+            logger.info(f"  clean img/pix {res['clean']['image_auroc']:6.2f}/{res['clean']['pixel_auroc']:6.2f} | "
+                        f"robust img(det) {h.get('image_auroc', float('nan')):6.2f} pix(flip) {h.get('pixel_auroc', float('nan')):6.2f}"
+                        + (f" head {h['head_auroc']:6.2f}" if "head_auroc" in h else "") + f" ({res['seconds']}s)")
+            for f in res["flags"]:
+                logger.warning(f"  FLAG: {f}")
+            del model
+            cleanup_gpu()
+        except Exception as e:
+            logger.error(f"  {cls}: {e}")
+            logger.error(traceback.format_exc())
+
+    if summary:
+        keys = ["image_auroc", "pixel_auroc"]
+        mean = {
+            "clean": {k: round(float(np.mean([r["clean"][k] for r in summary.values()])), 2) for k in keys},
+            "robust": {k: round(float(np.mean([r["headline"][k] for r in summary.values() if k in r["headline"]])), 2)
+                       for k in keys if any(k in r["headline"] for r in summary.values())},
+            "classes": list(summary.keys()),
+        }
+        (out_dir / "summary.json").write_text(json.dumps(mean, indent=2))
+        logger.info(f"MEAN over {len(summary)} classes: clean {mean['clean']} | robust {mean['robust']}")
 
 
 if __name__ == "__main__":
