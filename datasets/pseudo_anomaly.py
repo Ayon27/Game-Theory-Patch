@@ -6,14 +6,12 @@ color jitters, and elastic distortions for semi-supervised anomaly detection
 and adversarial training.
 """
 
-import math
 import random
 import numpy as np
 import cv2
 import torch
 from PIL import Image
 from torchvision import transforms
-from scipy.ndimage import gaussian_filter
 
 # Spatial patch size bounds for anomaly generation (min_size, max_size)
 BOUNDS = {

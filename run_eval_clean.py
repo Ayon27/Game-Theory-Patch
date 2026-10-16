@@ -3,8 +3,7 @@
 Clean Evaluation CLI: Adversarially Trained Models on VisA & MVTec
 ==================================================================
 Evaluates clean classification accuracy, normal/anomaly detection rates,
-F1-score, Image AUROC, and Pixel AUROC for both standard (_last) and
-Weight-Averaged (_wa) model checkpoints.
+F1-score, Image AUROC, and Pixel AUROC for trained model checkpoints.
 
 Usage:
     python run_eval_clean.py --dataset visa --class_name all --checkpoint_type both
@@ -14,14 +13,12 @@ Usage:
 
 import os
 import sys
-import json
 import time
-import logging
 import argparse
+import traceback
 from pathlib import Path
 from typing import Dict, Any
 
-import torch
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -31,81 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from configs.default_config import add_common_cli_arguments, parse_and_merge_config, DEFAULT_CONFIG
 from datasets.utils import get_dataloader
 from models.model_wrapper import get_model
-from utils import resolve_target_classes, cleanup_gpu
-
-
-def setup_logger(log_file=None):
-    """Configures dual logging to console and persistent log file."""
-    logger = logging.getLogger("clean_eval")
-    logger.setLevel(logging.INFO)
-    logger.handlers = []
-    formatter = logging.Formatter(fmt="[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
-
-    if log_file:
-        os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
-        file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-
-    return logger
-
-
-def format_markdown_report(results: Dict[str, Any], dataset: str, model_name: str, training_type: str) -> str:
-    """Generates a GitHub-flavored Markdown evaluation report."""
-    lines = [
-        f"# Clean Evaluation Report: {model_name.upper()} ({training_type.upper()}) on {dataset.upper()}",
-        "", f"**Generated:** {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
-        f"**Total Classes Evaluated:** {len(results.get('classes', {}))}", "",
-    ]
-
-    has_both = results.get("has_both", False)
-    lines.append("## Summary Table\n")
-
-    if has_both:
-        lines.append("| Class | WA Head Acc (%) | WA Top-K Acc (%) | Last Head Acc (%) | Delta Head | WA Img AUROC (%) | Last Img AUROC (%) | WA Pix AUROC (%) | Last Pix AUROC (%) |")
-        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
-        for cls, data in results.get("classes", {}).items():
-            wa, last = data.get("wa", {}), data.get("last", {})
-            delta = wa.get("accuracy", 0.0) - last.get("accuracy", 0.0)
-            sign = "+" if delta > 0 else ""
-            lines.append(
-                f"| `{cls}` | **{wa.get('accuracy', 0.0):.2f}%** | **{wa.get('topk_accuracy', wa.get('accuracy', 0.0)):.2f}%** | "
-                f"{last.get('accuracy', 0.0):.2f}% | {sign}{delta:.2f}% | "
-                f"**{wa.get('image_auroc', 0.0):.2f}%** | {last.get('image_auroc', 0.0):.2f}% | "
-                f"**{wa.get('pixel_auroc', 0.0):.2f}%** | {last.get('pixel_auroc', 0.0):.2f}% |"
-            )
-        mean_wa, mean_last = results.get("mean", {}).get("wa", {}), results.get("mean", {}).get("last", {})
-        delta = mean_wa.get("accuracy", 0.0) - mean_last.get("accuracy", 0.0)
-        sign = "+" if delta > 0 else ""
-        lines.append(
-            f"| **MEAN** | **{mean_wa.get('accuracy', 0.0):.2f}%** | **{mean_wa.get('topk_accuracy', mean_wa.get('accuracy', 0.0)):.2f}%** | "
-            f"{mean_last.get('accuracy', 0.0):.2f}% | **{sign}{delta:.2f}%** | "
-            f"**{mean_wa.get('image_auroc', 0.0):.2f}%** | {mean_last.get('image_auroc', 0.0):.2f}% | "
-            f"**{mean_wa.get('pixel_auroc', 0.0):.2f}%** | {mean_last.get('pixel_auroc', 0.0):.2f}% |"
-        )
-    else:
-        ck_type = results.get("checkpoint_type", "wa")
-        lines.append("| Class | Head Acc (%) | Top-K Acc (%) | Normal Acc (%) | Anomaly Acc (%) | F1 (%) | Img AUROC (%) | Pix AUROC (%) |")
-        lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
-        for cls, data in results.get("classes", {}).items():
-            m = data.get(ck_type, {})
-            lines.append(
-                f"| `{cls}` | **{m.get('accuracy', 0.0):.2f}%** | **{m.get('topk_accuracy', m.get('accuracy', 0.0)):.2f}%** | "
-                f"{m.get('normal_acc', 0.0):.2f}% | {m.get('anomaly_acc', 0.0):.2f}% | "
-                f"{m.get('f1', 0.0):.2f}% | {m.get('image_auroc', 0.0):.2f}% | {m.get('pixel_auroc', 0.0):.2f}% |"
-            )
-        mean_m = results.get("mean", {}).get(ck_type, {})
-        lines.append(
-            f"| **MEAN** | **{mean_m.get('accuracy', 0.0):.2f}%** | **{mean_m.get('topk_accuracy', mean_m.get('accuracy', 0.0)):.2f}%** | "
-            f"{mean_m.get('normal_acc', 0.0):.2f}% | {mean_m.get('anomaly_acc', 0.0):.2f}% | "
-            f"{mean_m.get('f1', 0.0):.2f}% | {mean_m.get('image_auroc', 0.0):.2f}% | {mean_m.get('pixel_auroc', 0.0):.2f}% |"
-        )
-
-    return "\n".join(lines)
+from utils import resolve_target_classes, cleanup_gpu, setup_logger
 
 
 def run_evaluation(args):
@@ -121,7 +44,7 @@ def run_evaluation(args):
     top_k = config.get("top_k_patch", DEFAULT_CONFIG["top_k_patch"])
     patches_per_side = image_size // config.get("patch_size", DEFAULT_CONFIG["patch_size"])
 
-    logger = setup_logger(getattr(args, "log_file", None))
+    logger = setup_logger("clean_eval", log_file=getattr(args, "log_file", None))
     target_classes = resolve_target_classes(config, getattr(args, "classes", None))
 
     logger.info("=" * 78)
@@ -131,7 +54,7 @@ def run_evaluation(args):
     logger.info(f"Checkpoint Type: {checkpoint_type.upper()} | Batch Size: {test_batch_size} | Top-K: {top_k}")
     logger.info("=" * 78)
 
-    save_dir = os.path.join(checkpoint_dir, training_type, model_name)
+    save_dir = os.path.join(checkpoint_dir, model_name)
     eval_checkpoints = ["wa", "last"] if checkpoint_type == "both" else [checkpoint_type]
 
     results: Dict[str, Any] = {
@@ -161,7 +84,7 @@ def run_evaluation(args):
         for ck in eval_checkpoints:
             ckpt_path = os.path.join(save_dir, f"{dataset_name}_{cls}_{ck}.pth")
             if not os.path.exists(ckpt_path):
-                alt1 = os.path.join(checkpoint_dir, model_name, f"{dataset_name}_{cls}_{ck}.pth")
+                alt1 = os.path.join(checkpoint_dir, training_type, model_name, f"{dataset_name}_{cls}_{ck}.pth")
                 if os.path.exists(alt1):
                     ckpt_path = alt1
                 else:
@@ -175,7 +98,6 @@ def run_evaluation(args):
                     num_classes=config.get("num_classes", DEFAULT_CONFIG["num_classes"]),
                     image_size=image_size,
                     device=device, checkpoint_path=ckpt_path,
-                    target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
                     pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
                     triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
@@ -202,8 +124,6 @@ def run_evaluation(args):
                 cleanup_gpu()
 
             except Exception as e:
-                import traceback
-                logger.error(f"  Error evaluating '{ck}' on '{cls}': {e}")
                 logger.error(traceback.format_exc())
 
         if checkpoint_type == "both" and "wa" in results["classes"][cls] and "last" in results["classes"][cls]:
@@ -234,19 +154,6 @@ def run_evaluation(args):
     total_eval_time = time.time() - start_eval_time
     logger.info(f"\nEvaluation finished in {total_eval_time:.1f}s ({total_eval_time / 60:.2f} mins).")
 
-    if args.output_json:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output_json)), exist_ok=True)
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2)
-        logger.info(f"Saved JSON results to: {args.output_json}")
-
-    if args.output_md:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output_md)), exist_ok=True)
-        md_content = format_markdown_report(results, dataset_name, model_name, training_type)
-        with open(args.output_md, "w", encoding="utf-8") as f:
-            f.write(md_content)
-        logger.info(f"Saved Markdown report to: {args.output_md}")
-
     logger.info("=" * 78 + "\n")
     return results
 
@@ -254,11 +161,9 @@ def run_evaluation(args):
 def main():
     parser = argparse.ArgumentParser(description="Evaluate Clean Accuracy and AUROC for Trained Defense Models")
     parser = add_common_cli_arguments(parser)
-    parser.add_argument("--checkpoint_type", type=str, default="both", choices=["wa", "last", "both"],
-                        help="Checkpoint variant to evaluate.")
+    parser.add_argument("--checkpoint_type", type=str, default="last", choices=["last", "wa", "both"],
+                        help="Checkpoint variant to evaluate ('last' is standard; 'wa' and 'both' for legacy).")
     parser.add_argument("--log_file", type=str, default="logs/eval_clean_wrn_visa.log")
-    parser.add_argument("--output_json", type=str, default="results/clean_accuracy_wrn_visa.json")
-    parser.add_argument("--output_md", type=str, default="results/clean_accuracy_wrn_visa.md")
     args = parser.parse_args()
     run_evaluation(args)
 

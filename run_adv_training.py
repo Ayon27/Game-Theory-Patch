@@ -2,7 +2,7 @@
 """
 CLI Entrypoint: Adversarial Training on VisA and MVTec
 ======================================================
-Executes multi-task TRADES adversarial training + Weight Averaging.
+Executes multi-task TRADES adversarial training.
 
 Usage:
     python run_adv_training.py --model_name wrn --dataset visa --class_name all --epochs 300 --batch_size 16 --eps 8
@@ -11,6 +11,7 @@ Usage:
 
 import argparse
 import sys
+import traceback
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -58,7 +59,6 @@ def main():
             ckpt_path = run_adversarial_training(cls_config)
             completed.append((cls, ckpt_path))
         except Exception as e:
-            import traceback
             print(f"\n[ERROR] Training failed for class '{cls}': {e}")
             traceback.print_exc()
             failed.append((cls, str(e)))

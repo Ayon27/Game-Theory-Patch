@@ -9,7 +9,6 @@ import os
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
-from torchvision import transforms
 from scipy.ndimage import gaussian_filter
 from sklearn.metrics import roc_auc_score
 

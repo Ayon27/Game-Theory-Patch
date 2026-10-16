@@ -15,6 +15,7 @@ from typing import Optional, Dict, Any
 from sklearn.metrics import roc_curve
 
 from configs.default_config import DEFAULT_CONFIG
+from .model_utils import load_model_weights
 from .wideresnet import build_wrn_model, build_ramp_model
 from .dino_patchguard import build_dino_model
 from datasets.utils import get_auc
@@ -31,14 +32,12 @@ class ExpertWrapper(nn.Module):
                  model: nn.Module,
                  mode: str = DEFAULT_CONFIG["mode"],
                  device: str = DEFAULT_CONFIG["device"],
-                 target_size: Optional[int] = DEFAULT_CONFIG["target_size"],
                  triage_mode: str = DEFAULT_CONFIG["triage_mode"]):
         super().__init__()
         self.model_name = model_name
         self.model = model
         self.mode = mode
         self.device = device
-        self.target_size = target_size
         self.triage_mode = triage_mode
         self.set_mode(mode)
         self.to(device)
@@ -50,15 +49,27 @@ class ExpertWrapper(nn.Module):
         if hasattr(self.model, "set_mode"):
             self.model.set_mode(mode)
 
-    def forward(self, x: torch.Tensor):
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if "model" in self.__dict__ and hasattr(self.__dict__["model"], name):
+                return getattr(self.__dict__["model"], name)
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+
+    def forward(self, x: torch.Tensor, *args, **kwargs):
         """
         Differentiable forward pass for both clean inference and attack gradient tracking.
-        Expects images in [0, 1]. Automatically resizes to target_size if specified.
+        Expects images in [0, 1].
         """
         x = x.to(self.device)
-        if self.target_size is not None and (x.shape[-2] != self.target_size or x.shape[-1] != self.target_size):
-            x = F.interpolate(x, size=(self.target_size, self.target_size), mode="bilinear", align_corners=False)
-        return self.model(x)
+        return self.model(x, *args, **kwargs)
+
+    def get_attention_regularization_loss(self, *args, **kwargs) -> torch.Tensor:
+        """Delegates attention uniformity regularization to base model if supported."""
+        if hasattr(self.model, "get_attention_regularization_loss"):
+            return self.model.get_attention_regularization_loss(*args, **kwargs)
+        return torch.tensor(0.0, device=self.device)
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor):
@@ -148,7 +159,8 @@ class ExpertWrapper(nn.Module):
                     pred_cal_l = (logit_diff >= opt_l_th).astype(int)
                     metrics["calibrated_logit_acc"] = round(float(np.mean(pred_cal_l == all_labels) * 100.0), 2)
                     metrics["calibrated_logit_th"] = round(opt_l_th, 4)
-                except Exception:
+                except (ValueError, RuntimeError):
+                    # Skipped if test split contains only a single class (e.g. normal only)
                     pass
 
         if self.mode in ["patch", "both"] and len(test_scores) > 0:
@@ -201,38 +213,12 @@ class ExpertWrapper(nn.Module):
                     metrics["normal_acc"] = metrics["topk_normal_acc"]
                     metrics["anomaly_acc"] = metrics["topk_anomaly_acc"]
                     metrics["f1"] = metrics["topk_f1"]
-            except Exception:
+            except (ValueError, RuntimeError):
+                # Skipped if test split contains only a single class
                 pass
 
         return metrics
 
-
-def load_model_weights(model: nn.Module, checkpoint_path: str, device: str = "cpu"):
-    """Robustly loads model state_dict handling various key prefixes."""
-    if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}")
-
-    data = torch.load(checkpoint_path, map_location=device)
-    if isinstance(data, dict):
-        if "model_state_dict" in data:
-            raw_sd = data["model_state_dict"]
-        elif "state_dict" in data:
-            raw_sd = data["state_dict"]
-        else:
-            raw_sd = data
-    else:
-        raw_sd = data
-
-    clean_sd = {}
-    for k, v in raw_sd.items():
-        clean_k = k
-        for prefix in ["module.", "model.", "expert."]:
-            if clean_k.startswith(prefix):
-                clean_k = clean_k[len(prefix):]
-        clean_sd[clean_k] = v
-
-    model.load_state_dict(clean_sd, strict=False)
-    print(f"Loaded weights into {model.__class__.__name__} from {checkpoint_path}")
 
 
 def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
@@ -242,7 +228,6 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
               image_size: int = DEFAULT_CONFIG["image_size"],
               device: str = DEFAULT_CONFIG["device"],
               gradient_checkpointing: bool = DEFAULT_CONFIG["gradient_checkpointing"],
-              target_size: Optional[int] = DEFAULT_CONFIG["target_size"],
               checkpoint_path: Optional[str] = None,
               pretrained: bool = DEFAULT_CONFIG["pretrained"],
               pretrained_path: Optional[str] = DEFAULT_CONFIG["pretrained_path"],
@@ -305,6 +290,5 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
         model=base_model,
         mode=mode,
         device=device,
-        target_size=target_size,
         triage_mode=triage_mode
     )

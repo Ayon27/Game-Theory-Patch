@@ -80,8 +80,8 @@ class EnsembleExpert(nn.Module):
             return aggregate_patch_scores(scores_list)
 
         else:  # 'both'
-            logits_list = [o[0] for o in outputs]
-            scores_list = [o[1] for o in outputs]
+            logits_list = [o[0] if isinstance(o, tuple) else o for o in outputs]
+            scores_list = [o[1] if isinstance(o, tuple) else o for o in outputs]
 
             if self.aggregation == "majority_vote":
                 agg_logits = aggregate_logits_voting(logits_list)

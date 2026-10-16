@@ -12,7 +12,7 @@ and columns correspond to Attacker strategies (attack vectors).
 Uses Linear Programming via scipy.optimize.linprog.
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, List
 import numpy as np
 from scipy.optimize import linprog
 

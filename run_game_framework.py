@@ -10,7 +10,6 @@ Usage:
 import argparse
 import sys
 import numpy as np
-import torch
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -88,7 +87,6 @@ def main():
                     training_type=training_type,
                     num_classes=config.get("num_classes", DEFAULT_CONFIG["num_classes"]),
                     image_size=image_size, device=device,
-                    target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
                     checkpoint_path=ckpt_path,
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
                     pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"])

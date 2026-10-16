@@ -7,13 +7,13 @@ coupled with a spatial Transformer Discriminator.
 """
 
 import math
-import re
 import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from configs.default_config import DEFAULT_CONFIG
+from .model_utils import attention_weighted_pooling
 
 
 def _attn_forward_wrapper(attn_obj):
@@ -188,13 +188,11 @@ class DINOPatchGuard(nn.Module):
 
     def forward(self, x: torch.Tensor, use_reg: bool = False):
         embeddings, attn_weights = self.feature_extractor(x, use_reg)
+        self.last_attn_weights = attn_weights if use_reg else None
         patch_scores = self.discriminator(embeddings)
 
         # Image-level calibration: Attention Pooling using patch scores
-        # Smoothly concentrates the image head on anomalous patches instead of diluting via GAP
-        patch_probs = torch.sigmoid(patch_scores).unsqueeze(-1)
-        pooled_embeddings = (embeddings * patch_probs).sum(dim=1) / (patch_probs.sum(dim=1) + 1e-6)
-        logits = self.image_head(pooled_embeddings)
+        logits = attention_weighted_pooling(embeddings, patch_scores, self.image_head)
 
         if self.mode == "image":
             return logits
@@ -202,6 +200,24 @@ class DINOPatchGuard(nn.Module):
             return patch_scores
         else:
             return logits, patch_scores
+
+    def get_attention_regularization_loss(self, delta: float = None) -> torch.Tensor:
+        """
+        PatchGuard Attention Uniformity Regularization (Eq. 5 in Nafez et al., CVPR 2025).
+        R = (1/H) * sum_h sum_j sum_k ReLU(delta - A_{h,j,k})
+        Penalizes attention collapse by forcing attention weights toward uniform degree.
+        """
+        weights = getattr(self, "last_attn_weights", None)
+        if not weights:
+            return torch.tensor(0.0, device=self.device)
+        if delta is None:
+            delta = 1.0 / self.num_patches
+        reg = torch.tensor(0.0, device=self.device)
+        for w in weights:
+            # w shape: [B, H, N, N]
+            penalty = F.relu(delta - w)
+            reg = reg + penalty.mean() * w.shape[-1]
+        return reg / len(weights)
 
 
 def build_dino_model(image_size: int = DEFAULT_CONFIG["image_size"],

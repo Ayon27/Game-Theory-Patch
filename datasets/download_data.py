@@ -10,6 +10,7 @@ import tarfile
 import zipfile
 import shutil
 import argparse
+import subprocess
 
 
 def download_and_extract(url: str, dest_path: str, ext_name: str, archive_format: str = "tar"):
@@ -18,11 +19,16 @@ def download_and_extract(url: str, dest_path: str, ext_name: str, archive_format
 
     if not os.path.exists(filepath):
         print(f"Downloading {ext_name} ...")
-        # Try gdown or wget or curl
-        exit_code = os.system(f'gdown "{url}" -O "{filepath}"')
+        # Try gdown or curl via subprocess
+        try:
+            res = subprocess.run(["gdown", url, "-O", filepath], capture_output=True)
+            exit_code = res.returncode
+        except FileNotFoundError:
+            exit_code = 1
+
         if exit_code != 0 or not os.path.exists(filepath):
-            print(f"gdown failed, falling back to curl/wget...")
-            os.system(f'curl -L "{url}" -o "{filepath}"')
+            print("gdown failed, falling back to curl...")
+            subprocess.run(["curl", "-L", url, "-o", filepath], check=True)
         print("Download finished.")
     else:
         print(f"Archive {ext_name} already downloaded.")
@@ -30,7 +36,11 @@ def download_and_extract(url: str, dest_path: str, ext_name: str, archive_format
     print(f"Extracting {ext_name} ...")
     if archive_format == "tar":
         with tarfile.open(filepath, "r:*") as tar:
-            tar.extractall(dest_path)
+            try:
+                tar.extractall(dest_path, filter="data")
+            except TypeError:
+                # Python < 3.12 compatibility
+                tar.extractall(dest_path)
     elif archive_format == "zip":
         with zipfile.ZipFile(filepath, "r") as zip_ref:
             zip_ref.extractall(dest_path)

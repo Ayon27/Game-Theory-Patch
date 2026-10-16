@@ -6,10 +6,9 @@ AE-SAGA (Adversarial Ensemble Self-Attention Gradient Attack).
 Aligned with both Image-level classification and Patch-level anomaly detection.
 """
 
-import math
 import torch
 import torch.nn.functional as F
-from typing import List, Optional, Union
+from typing import List, Optional
 
 from configs.default_config import DEFAULT_CONFIG
 from .attack_utils import project_linf, project_l2, project_l1

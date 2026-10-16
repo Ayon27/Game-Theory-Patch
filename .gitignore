@@ -28,6 +28,7 @@ weights/
 
 # Logs and training outputs
 logs/
+scripts/
 *.log
 *.tlog
 *.logt
@@ -37,13 +38,12 @@ slurm-*.err
 
 # Experiment results and matrices
 *payoff_matrix/
-*results/
-results/
+results/*
+!results/.gitkeep
 outputs/
 runs/
 wandb/
 lightning_logs/
-tests/
 
 # Generated figures and visual artifacts
 *.png
@@ -85,3 +85,6 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
+
+# Misc
+*.tex

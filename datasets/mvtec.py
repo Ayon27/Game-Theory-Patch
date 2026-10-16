@@ -7,13 +7,10 @@ and evaluation on normal + anomalous test images with ground-truth pixel masks.
 
 import os
 import random
-from PIL import Image
-import torch
-import torch.utils.data as data
-from torchvision import transforms
+from .base import BaseAnomalyDataset
 
 
-class MVTecDataset(data.Dataset):
+class MVTecDataset(BaseAnomalyDataset):
     """
     PyTorch Dataset for the MVTec Anomaly Detection benchmark.
     Returns: (image, label, mask, foreground_mask)
@@ -35,23 +32,12 @@ class MVTecDataset(data.Dataset):
                  seed: int = 42,
                  transform=None,
                  mask_transform=None):
-        super().__init__()
+        super().__init__(size=size, transform=transform, mask_transform=mask_transform)
         self.path = os.path.join(path, class_name)
         self.class_name = class_name
         self.split = split
-        self.size = size
         self.has_fg_mask = class_name in self.FG_CLASSES
 
-        self.transform = transform or transforms.Compose([
-            transforms.Resize((size, size), transforms.InterpolationMode.LANCZOS),
-            transforms.ToTensor()
-        ])
-        self.mask_transform = mask_transform or transforms.Compose([
-            transforms.Resize((size, size), transforms.InterpolationMode.NEAREST),
-            transforms.ToTensor()
-        ])
-
-        self.data = []
         normal_dir = os.path.join(self.path, split, "good")
         fg_mask_path = os.path.join(self.path, split, "foreground_mask") if (split == 'train' and self.has_fg_mask) else None
 
@@ -82,30 +68,3 @@ class MVTecDataset(data.Dataset):
 
             random.seed(seed)
             random.shuffle(self.data)
-
-    def __len__(self):
-        return len(self.data)
-
-    def __getitem__(self, idx):
-        img_path, mask_path, fg_path = self.data[idx]
-        image = Image.open(img_path).convert('RGB')
-        image = self.transform(image)
-
-        if mask_path and os.path.exists(mask_path):
-            mask_img = Image.open(mask_path).convert('RGB')
-            mask = self.mask_transform(mask_img)
-            mask = (1.0 - torch.all(mask == 0, dim=0).float())
-            label = 1
-        else:
-            _, h, w = image.shape
-            mask = torch.zeros((h, w), dtype=torch.float32)
-            label = 0
-
-        _, h, w = image.shape
-        if fg_path and os.path.exists(fg_path):
-            fg_img = Image.open(fg_path).convert('L').resize((self.size, self.size), Image.NEAREST)
-            foreground_mask = transforms.ToTensor()(fg_img).squeeze(0)
-        else:
-            foreground_mask = torch.ones((h, w), dtype=torch.float32)
-
-        return image, label, mask, foreground_mask

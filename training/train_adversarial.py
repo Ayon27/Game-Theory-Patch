@@ -1,7 +1,7 @@
 """
 Adversarial Training Engine for VisA and MVTec
 ==============================================
-Implements both the DM-Improves-AT (Wang et al., 2023) TRADES + Weight Averaging
+Implements both the DM-Improves-AT (Wang et al., 2023) TRADES
 methodology and standard PGD-AT for anomaly detection models (WRN, RAMP, DINO).
 Supports image-level binary classification and patch-level anomaly detection.
 """
@@ -10,7 +10,6 @@ import os
 import math
 import time
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -21,7 +20,6 @@ from datasets.pseudo_anomaly import AnomalyGenerator
 from models.model_wrapper import get_model
 from attacks.attack_suite import generate_pgd_adversarial
 from training.losses import UnifiedLoss, trades_loss
-from training.wa_trainer import WeightAveraging, get_parameter_groups
 from utils import cleanup_gpu
 
 
@@ -45,11 +43,26 @@ def _clip_and_step(optimizer, scaler, use_scaler, model, clip_grad):
         optimizer.step()
 
 
-def _maybe_resize(images, model_size):
-    """Resize images to model_size if specified (e.g. optional target_size downsampling)."""
-    if model_size is not None and (images.shape[-1] != model_size or images.shape[-2] != model_size):
-        return F.interpolate(images, size=(model_size, model_size), mode="bilinear", align_corners=False)
-    return images
+def get_parameter_groups(model, weight_decay=DEFAULT_CONFIG["weight_decay"]):
+    """
+    Separates weights (conv, linear) from normalization layers and biases.
+    Applies weight decay exclusively to weights, with 0.0 weight decay on BatchNorm.
+    """
+    decay_params = []
+    no_decay_params = []
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if 'batchnorm' in name.lower() or 'bn' in name.lower() or 'bias' in name.lower() or 'norm' in name.lower():
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    return [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0}
+    ]
 
 
 def train_epoch_trades(model,
@@ -57,7 +70,6 @@ def train_epoch_trades(model,
                        train_loader,
                        optimizer,
                        device: str = DEFAULT_CONFIG["device"],
-                       wa_helper: WeightAveraging = None,
                        global_step: int = 0,
                        epsilon_train: float = DEFAULT_CONFIG["epsilon_train"],
                        step_train: int = DEFAULT_CONFIG["step_train"],
@@ -70,10 +82,12 @@ def train_epoch_trades(model,
                        adv_train: bool = DEFAULT_CONFIG["adv_train"],
                        scaler=None,
                        use_amp: bool = DEFAULT_CONFIG["use_amp"],
-                       amp_dtype=torch.bfloat16):
+                       amp_dtype=torch.bfloat16,
+                       use_reg: bool = DEFAULT_CONFIG["use_attention_reg"],
+                       reg_alpha: float = DEFAULT_CONFIG["reg_alpha"]):
     """
-    Runs one training epoch using the DM-Improves-AT TRADES + Weight Averaging recipe.
-    Supports optional target_size downsampling, native AMP, and decoupled backpropagation.
+    Runs one training epoch using the DM-Improves-AT TRADES recipe.
+    Supports native AMP and decoupled backpropagation.
     """
     model.train()
     total_loss = 0.0
@@ -82,7 +96,6 @@ def train_epoch_trades(model,
     total_samples = 0
     step = global_step
     use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
-    model_size = getattr(model, "target_size", None)
     eff_steps = step_train if adv_train else 0
     eff_beta = beta if adv_train else 0.0
 
@@ -92,8 +105,7 @@ def train_epoch_trades(model,
         bs = clean_images.size(0)
         img_dim = clean_images.shape[-1]
 
-        # Pre-resize images if target_size is configured
-        clean_in = _maybe_resize(clean_images, model_size)
+        clean_in = clean_images
 
         # 1. Normal Samples TRADES
         norm_labels = torch.zeros(bs, dtype=torch.long, device=device)
@@ -112,7 +124,9 @@ def train_epoch_trades(model,
                 beta=eff_beta,
                 label_smoothing=label_smoothing,
                 pos_weight=pos_weight,
-                mode=mode
+                mode=mode,
+                use_reg=use_reg,
+                reg_alpha=reg_alpha
             )
             scaled_norm = 0.5 * loss_norm
 
@@ -133,7 +147,7 @@ def train_epoch_trades(model,
         patch_masks = label_patch(patchify(aug_masks, patch_size=patch_size)).to(device)
         anom_labels = torch.ones(bs, dtype=torch.long, device=device)
 
-        aug_in = _maybe_resize(aug_images, model_size)
+        aug_in = aug_images
 
         with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
             loss_anom, m_anom = trades_loss(
@@ -147,7 +161,9 @@ def train_epoch_trades(model,
                 beta=eff_beta,
                 label_smoothing=label_smoothing,
                 pos_weight=pos_weight,
-                mode=mode
+                mode=mode,
+                use_reg=use_reg,
+                reg_alpha=reg_alpha
             )
             scaled_anom = 0.5 * loss_anom
 
@@ -167,9 +183,6 @@ def train_epoch_trades(model,
         batch_clean = 0.5 * (m_norm.get("clean_loss", norm_loss_val) + m_anom.get("clean_loss", anom_loss_val))
         batch_robust = 0.5 * (m_norm.get("robust_loss", 0.0) + m_anom.get("robust_loss", 0.0))
 
-        # Update Weight Averaging shadow model
-        if wa_helper is not None:
-            wa_helper.update(model, step=step)
         step += 1
 
         total_loss += batch_loss * bs
@@ -205,13 +218,12 @@ def train_epoch_pgd_at(model,
                        amp_dtype=torch.bfloat16):
     """
     Runs one training epoch using standard PGD min-max adversarial training.
-    Supports optional target_size downsampling, native AMP, and decoupled backpropagation.
+    Supports native AMP and decoupled backpropagation.
     """
     model.train()
     total_loss = 0.0
     total_samples = 0
     use_scaler = (scaler is not None and getattr(scaler, "is_enabled", lambda: False)())
-    model_size = getattr(model, "target_size", None)
 
     for batch in train_loader:
         clean_images = batch[0].to(device)
@@ -219,7 +231,7 @@ def train_epoch_pgd_at(model,
         bs = clean_images.size(0)
         img_dim = clean_images.shape[-1]
 
-        clean_in = _maybe_resize(clean_images, model_size)
+        clean_in = clean_images
 
         # 1. Normal samples branch
         normal_batches = [clean_in]
@@ -256,7 +268,7 @@ def train_epoch_pgd_at(model,
         aug_masks = aug_masks.to(device)
         patch_masks = label_patch(patchify(aug_masks, patch_size=patch_size)).to(device)
 
-        aug_in = _maybe_resize(aug_images, model_size)
+        aug_in = aug_images
 
         anomaly_batches = [aug_in]
         if adv_train:
@@ -293,7 +305,7 @@ def train_epoch_pgd_at(model,
 def run_adversarial_training(config: dict):
     """
     Executes adversarial training for custom models on VisA and MVTec.
-    Supports both DM-Improves-AT (TRADES + WA) and standard PGD-AT.
+    Supports both DM-Improves-AT (TRADES) and standard PGD-AT.
     """
     set_seed(config.get("seed", DEFAULT_CONFIG["seed"]))
     device = config.get("device", DEFAULT_CONFIG["device"])
@@ -315,7 +327,6 @@ def run_adversarial_training(config: dict):
     training_mode = config.get("training_mode", DEFAULT_CONFIG["training_mode"]).lower()
     raw_beta = config.get("beta", DEFAULT_CONFIG["beta"])
     beta = get_class_beta(dataset_name, class_name, raw_beta)
-    tau = config.get("tau", DEFAULT_CONFIG["tau"])
     label_smoothing = config.get("ls", DEFAULT_CONFIG["ls"])
     pos_weight = config.get("pos_weight", DEFAULT_CONFIG["pos_weight"])
     optimizer_type = config.get("optimizer", DEFAULT_CONFIG["optimizer"]).lower()
@@ -328,7 +339,6 @@ def run_adversarial_training(config: dict):
     save_dir = os.path.join(checkpoint_dir, model_name)
     os.makedirs(save_dir, exist_ok=True)
     save_path_last = os.path.join(save_dir, f"{dataset_name}_{class_name}_last.pth")
-    save_path_wa = os.path.join(save_dir, f"{dataset_name}_{class_name}_wa.pth")
 
     adaptive_note = " (Adaptive subtle defect tuning)" if beta != raw_beta else ""
     print("=" * 75)
@@ -336,9 +346,9 @@ def run_adversarial_training(config: dict):
     print(f"Training Mode: {training_mode.upper()} | Optimizer: {optimizer_type.upper()} | Device: {device}")
     print(f"Mode: {mode} | Train Batch: {train_batch_size} | Epochs: {epochs} | LR: {lr}")
     if training_mode == "trades":
-        print(f"TRADES Beta: {beta}{adaptive_note} | Pos Weight: {pos_weight} | WA Decay (tau): {tau} | Label Smoothing: {label_smoothing}")
+        print(f"TRADES Beta: {beta}{adaptive_note} | Pos Weight: {pos_weight} | Label Smoothing: {label_smoothing}")
     print(f"PGD Steps: {step_train} | Epsilon: {epsilon_train * 255:.1f}/255 | Clip Grad: {clip_grad}")
-    print(f"Outputs: {save_path_last} | {save_path_wa}")
+    print(f"Output: {save_path_last}")
     print("=" * 75)
 
     # 1. Prepare DataLoaders
@@ -362,7 +372,6 @@ def run_adversarial_training(config: dict):
         image_size=image_size,
         device=device,
         gradient_checkpointing=config.get("gradient_checkpointing", DEFAULT_CONFIG["gradient_checkpointing"]),
-        target_size=config.get("target_size", DEFAULT_CONFIG["target_size"]),
         pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
         pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
         triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
@@ -390,9 +399,8 @@ def run_adversarial_training(config: dict):
     if use_amp:
         print(f"Native Mixed Precision Active: AMP ({'BF16' if amp_dtype == torch.bfloat16 else 'FP16'})")
 
-    # 5. Setup Weight Averaging (WA) for DM-Improves-AT
-    wa_helper = None 
-    criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing, pos_weight=pos_weight)
+    # 5. Setup Loss
+    criterion = None
 
     # 6. Training Loop
     start_time = time.time()
@@ -406,7 +414,6 @@ def run_adversarial_training(config: dict):
                 train_loader=train_loader,
                 optimizer=optimizer,
                 device=device,
-                wa_helper=wa_helper,
                 global_step=global_step,
                 epsilon_train=epsilon_train,
                 step_train=step_train,
@@ -419,9 +426,13 @@ def run_adversarial_training(config: dict):
                 adv_train=config.get("adv_train", DEFAULT_CONFIG["adv_train"]),
                 scaler=scaler,
                 use_amp=use_amp,
-                amp_dtype=amp_dtype
+                amp_dtype=amp_dtype,
+                use_reg=config.get("use_attention_reg", DEFAULT_CONFIG["use_attention_reg"]),
+                reg_alpha=config.get("reg_alpha", DEFAULT_CONFIG["reg_alpha"])
             )
         else:
+            if criterion is None:
+                criterion = UnifiedLoss(mode=mode, label_smoothing=label_smoothing, pos_weight=pos_weight)
             epoch_loss = train_epoch_pgd_at(
                 model=expert_wrapper,
                 anomaly_generator=anomaly_generator,
@@ -449,11 +460,7 @@ def run_adversarial_training(config: dict):
         # Checkpoint saving
         if epoch % config.get("save_checkpoint_interval", DEFAULT_CONFIG["save_checkpoint_interval"]) == 0 or epoch == epochs:
             torch.save(expert_wrapper.model.state_dict(), save_path_last)
-            print(f"Saved standard model checkpoint to {save_path_last}", flush=True)
-            if wa_helper is not None:
-                wa_helper.update_bn(train_loader, device=device)
-                torch.save(wa_helper.get_model().model.state_dict(), save_path_wa)
-                print(f"Saved WA (Weight Averaged) model checkpoint to {save_path_wa}", flush=True)
+            print(f"Saved checkpoint to {save_path_last}", flush=True)
 
     elapsed = time.time() - start_time
     print(f"\nTraining completed in {elapsed / 60:.2f} minutes.")
@@ -473,24 +480,13 @@ def run_adversarial_training(config: dict):
                   f"Img AUROC: {last_metrics.get('image_auroc', 0.0):.2f}% | "
                   f"Pix AUROC: {last_metrics.get('pixel_auroc', 0.0):.2f}%")
 
-            if wa_helper is not None:
-                wa_expert = wa_helper.get_model()
-                wa_metrics = wa_expert.evaluate_dataloader(test_loader)
-                wa_topk = wa_metrics.get('topk_accuracy', wa_metrics.get('accuracy', 0.0))
-                wa_head = wa_metrics.get('head_accuracy', wa_metrics.get('calibrated_logit_acc', 0.0))
-                delta_topk = wa_topk - last_topk
-                sign = "+" if delta_topk > 0 else ""
-                print(f"[{class_name.upper()} - WA  ] Top-k Acc: {wa_topk:.2f}% (Head Acc: {wa_head:.2f}%) | "
-                      f"Img AUROC: {wa_metrics.get('image_auroc', 0.0):.2f}% | "
-                      f"Pix AUROC: {wa_metrics.get('pixel_auroc', 0.0):.2f}% | WA Gain: {sign}{delta_topk:.2f}%")
+
         except Exception as e:
             print(f"[WARNING] Post-training clean evaluation encountered an error: {e}")
         print("-" * 75 + "\n")
 
     del expert_wrapper
     del train_loader, test_loader
-    if wa_helper is not None:
-        del wa_helper
     cleanup_gpu()
 
     return res_path

@@ -12,7 +12,6 @@ import torch.nn.functional as F
 
 from configs.default_config import DEFAULT_CONFIG
 from attacks.attack_utils import project_linf as _project_linf
-from attacks.attack_suite import PatchAttackLoss
 
 
 class SmoothCrossEntropyLoss(nn.Module):
@@ -98,7 +97,9 @@ def trades_loss(model: nn.Module,
                 beta: float = DEFAULT_CONFIG["beta"],
                 label_smoothing: float = DEFAULT_CONFIG["ls"],
                 pos_weight: float = DEFAULT_CONFIG["pos_weight"],
-                mode: str = DEFAULT_CONFIG["mode"]) -> Tuple[torch.Tensor, dict]:
+                mode: str = DEFAULT_CONFIG["mode"],
+                use_reg: bool = DEFAULT_CONFIG["use_attention_reg"],
+                reg_alpha: float = DEFAULT_CONFIG["reg_alpha"]) -> Tuple[torch.Tensor, dict]:
     """
     Multi-Task TRADES Training Loss formulation adapted from DM-Improves-AT (Wang et al., 2023).
     Minimizes:
@@ -170,19 +171,28 @@ def trades_loss(model: nn.Module,
         torch.clear_autocast_cache()
 
     # ─── Outer Minimization (TRADES Multi-Task Objective) ───
-    logits_clean, scores_clean = _unpack_outputs(model(x_natural), mode)
+    supports_reg = hasattr(model, "get_attention_regularization_loss") or hasattr(getattr(model, "model", None), "get_attention_regularization_loss")
+    logits_clean, scores_clean = _unpack_outputs(model(x_natural, use_reg=True) if (use_reg and supports_reg) else model(x_natural), mode)
     track_bn_stats(model, False)
     logits_adv, scores_adv = _unpack_outputs(model(x_adv), mode)
     track_bn_stats(model, True)
 
     loss_clean = 0.0
     loss_robust = 0.0
+    reg_val = 0.0
 
     # 1. Clean Loss
     if logits_clean is not None and y is not None:
         loss_clean = loss_clean + criterion_ce(logits_clean, y)
     if scores_clean is not None and masks is not None:
         loss_clean = loss_clean + criterion_patch_bce(scores_clean, masks)
+
+    # PatchGuard Attention Uniformity Regularization (ViT defense)
+    if use_reg and hasattr(model, "get_attention_regularization_loss"):
+        reg_loss = model.get_attention_regularization_loss()
+        if reg_loss is not None and isinstance(reg_loss, torch.Tensor) and reg_loss.numel() > 0 and reg_loss.requires_grad:
+            loss_clean = loss_clean + reg_alpha * reg_loss
+            reg_val = float(reg_loss.item())
 
     # 2. Robust Invariance Loss (zero-centered: strictly 0.0 when adv == clean)
     if logits_clean is not None and logits_adv is not None:
@@ -210,6 +220,7 @@ def trades_loss(model: nn.Module,
         "loss_total": float(loss_total.item()),
         "clean_loss": c_loss,
         "robust_loss": r_loss,
+        "reg_loss": reg_val,
     }
     return loss_total, metrics
 

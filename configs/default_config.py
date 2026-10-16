@@ -7,7 +7,6 @@ on VisA and MVTec anomaly datasets. All parameters are dynamically
 overridable from terminal CLI arguments.
 """
 
-import os
 import random
 import numpy as np
 import torch
@@ -36,17 +35,13 @@ SUBTLE_ANOMALY_BETA = {
     "visa": {
         "capsules": 1.5,
         "fryum": 2.0,
+        "macaroni1": 1.5,
+        "macaroni2": 2.0,
+        "pcb1": 1.5,
+        "pcb4": 2.0,
     }
 }
 
-
-def get_class_beta(dataset: str, class_name: str, beta: float = None) -> float:
-    """Returns class-adaptive TRADES beta if beta is unspecified or at default (5.0)."""
-    default_beta = DEFAULT_CONFIG["beta"]
-    if beta is None or beta == default_beta:
-        subtle_map = SUBTLE_ANOMALY_BETA.get(str(dataset).lower(), {})
-        return subtle_map.get(str(class_name).lower(), default_beta)
-    return beta
 
 DEFAULT_CONFIG = {
     # ─── Dataset & Data Loading ───
@@ -66,7 +61,6 @@ DEFAULT_CONFIG = {
     "mode": "both",                        # 'image' (2-class logits), 'patch' (patch scores), or 'both'
     "num_classes": 2,                      # Binary anomaly classification: 0=normal, 1=anomaly
     "patch_size": 14,                      # Patch size (14x14 -> 16x16 = 256 patches at 224x224)
-    "target_size": None,                   # Optional downsampling resolution (e.g. 32), None for native image_size
     "device": "cuda" if torch.cuda.is_available() else "cpu",
 
     # ─── Adversarial Training (DM-Improves-AT & PGD-AT) ───
@@ -76,14 +70,12 @@ DEFAULT_CONFIG = {
     "optimizer": "sgd",                    # 'sgd' (DM-Improves-AT with Nesterov) or 'adamw'
     "weight_decay": 5e-4,                  # Optimizer weight decay (0 on BN/biases)
     "beta": 5.0,                           # TRADES trade-off parameter (DM-Improves-AT standard: 5.0)
-    "tau": 0.995,                          # WA shadow model EMA decay (DM-Improves-AT)
     "ls": 0.1,                             # Label smoothing parameter (DM-Improves-AT standard: 0.1)
     "pos_weight": 3.0,                     # Positive class weight for spatial patch BCE (balanced for anomaly recall)
     "clip_grad": 1.0,                      # Gradient clipping max norm
     "adv_train": True,                     # Enable adversarial training (PGD-AT / TRADES)
     "step_train": 10,                      # PGD attack steps during training (DM-Improves-AT standard: 10)
     "epsilon_train": 8.0 / 255.0,          # Perturbation budget for training (8/255)
-    "use_pseudo_anomaly": True,            # Generate synthetic pseudo-anomalies during training
     "use_amp": True if torch.cuda.is_available() else False, # Enable Native Mixed Precision (AMP)
     "amp_dtype": "bfloat16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "float16",
     "gradient_checkpointing": False,       # Disable gradient checkpointing on modern high-VRAM GPUs (A100/V100/RTX4090)
@@ -96,20 +88,32 @@ DEFAULT_CONFIG = {
     "skip_existing": False,                # Skip classes whose final checkpoint already exists
 
     # ─── Adversarial Evaluation & Attacks ───
-    "attack_type": "all",                  # 'all', 'pgd', 'apgd_linf', 'apgd_l2', 'apgd_l1', 'mim', 'ae_saga'
     "step_test": 20,                       # Attack steps during evaluation
     "epsilon_test": 8.0 / 255.0,           # L_inf perturbation budget for evaluation (8/255)
     "step_size": 2.0 / 255.0,              # Step size per iteration
     "apgd_n_iter": 40,                     # APGD iteration budget
     "apgd_restarts": 1,                    # APGD random restarts
-    "ae_saga_samples": 4,                  # EOT sample count for AE-SAGA
+
 
     # ─── Game-Theoretic Framework (GaME) ───
     "game_n": 2,                           # Max defense subset ensemble size
-    "aggregation": "softmax_avg",          # 'softmax_avg', 'majority_vote', or 'topk_patch_avg'
+    "aggregation": "softmax_avg",          # 'softmax_avg' or 'majority_vote'
     "defense_pool": ["wrn", "dino"],       # Models in defense candidate pool
-    "top_k_patch": 3,                      # Top-k patches averaged for patch-to-image score
+    "top_k_patch": 5,                      # Top-k patches averaged for patch-to-image score (5 matches PatchGuard paper)
+    "use_attention_reg": True,             # PatchGuard Attention Uniformity Regularization (ViT defense)
+    "reg_alpha": 1.0,                      # Attention regularization loss weight (PatchGuard standard: 1.0)
 }
+
+
+def get_class_beta(dataset: str, class_name: str, beta: float = None) -> float:
+    """Returns class-adaptive TRADES beta respecting subtle defect ceilings."""
+    base_beta = DEFAULT_CONFIG["beta"] if beta is None else beta
+    subtle_map = SUBTLE_ANOMALY_BETA.get(str(dataset).lower(), {})
+    subtle_val = subtle_map.get(str(class_name).lower())
+    if subtle_val is not None:
+        return min(base_beta, subtle_val)
+    return base_beta
+
 
 
 def add_common_cli_arguments(parser):
@@ -135,7 +139,6 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--mode", type=str, default=D["mode"], choices=["image", "patch", "both"], help="Output mode.")
     parser.add_argument("--num_classes", type=int, default=D["num_classes"], help="Number of classes.")
     parser.add_argument("--patch_size", type=int, default=D["patch_size"], help="Patch size in pixels.")
-    parser.add_argument("--target_size", type=int, default=D["target_size"], help="Optional target downsample size (e.g. 32).")
     parser.add_argument("--device", type=str, default=D["device"], choices=["cuda", "cpu"], help="Compute device.")
 
     # Adversarial Training (DM-Improves-AT & PGD-AT)
@@ -145,14 +148,12 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--optimizer", type=str, default=D["optimizer"], choices=["sgd", "adamw"], help="Optimizer.")
     parser.add_argument("--weight_decay", type=float, default=D["weight_decay"], help="Weight decay.")
     parser.add_argument("--beta", type=float, default=D["beta"], help="TRADES beta trade-off parameter.")
-    parser.add_argument("--tau", type=float, default=D["tau"], help="Weight Averaging decay tau.")
     parser.add_argument("--ls", type=float, default=D["ls"], help="Label smoothing factor.")
     parser.add_argument("--pos_weight", type=float, default=D["pos_weight"], help="Positive class weight for patch BCE.")
     parser.add_argument("--clip_grad", type=float, default=D["clip_grad"], help="Gradient clipping max norm.")
     parser.add_argument("--adv_train", action=argparse.BooleanOptionalAction, default=D["adv_train"], help="Enable/disable adversarial training.")
     parser.add_argument("--step_train", type=int, default=D["step_train"], help="Attack steps during training.")
     parser.add_argument("--epsilon_train", type=float, default=D["epsilon_train"], help="Perturbation budget for training.")
-    parser.add_argument("--use_pseudo_anomaly", action=argparse.BooleanOptionalAction, default=D["use_pseudo_anomaly"], help="Generate pseudo-anomalies.")
     parser.add_argument("--use_amp", action=argparse.BooleanOptionalAction, default=D["use_amp"], help="Enable Native Mixed Precision (AMP).")
     parser.add_argument("--amp_dtype", type=str, default=D["amp_dtype"], help="AMP dtype (bfloat16 or float16).")
     parser.add_argument("--gradient_checkpointing", action=argparse.BooleanOptionalAction, default=D["gradient_checkpointing"], help="Enable/disable gradient checkpointing.")
@@ -165,21 +166,22 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--skip_existing", action=argparse.BooleanOptionalAction, default=False, help="Skip training if checkpoint already exists.")
 
     # Adversarial Evaluation & Attacks
-    parser.add_argument("--attack_type", type=str, default=D["attack_type"],
-                        choices=["all", "pgd", "apgd_linf", "apgd_l2", "apgd_l1", "mim", "ae_saga"], help="Attack type.")
     parser.add_argument("--step_test", type=int, default=D["step_test"], help="Attack steps during evaluation.")
     parser.add_argument("--epsilon_test", type=float, default=D["epsilon_test"], help="Perturbation budget for evaluation.")
     parser.add_argument("--step_size", type=float, default=D["step_size"], help="Step size per attack iteration.")
     parser.add_argument("--apgd_n_iter", type=int, default=D["apgd_n_iter"], help="APGD iteration budget.")
     parser.add_argument("--apgd_restarts", type=int, default=D["apgd_restarts"], help="APGD random restarts.")
-    parser.add_argument("--ae_saga_samples", type=int, default=D["ae_saga_samples"], help="EOT sample count for AE-SAGA.")
+
 
     # Game-Theoretic Framework (GaME)
     parser.add_argument("--game_n", type=int, default=D["game_n"], help="Max defense subset ensemble size.")
     parser.add_argument("--aggregation", type=str, default=D["aggregation"],
-                        choices=["softmax_avg", "majority_vote", "topk_patch_avg"], help="Ensemble aggregation strategy.")
+                        choices=["softmax_avg", "majority_vote"], help="Ensemble aggregation strategy.")
     parser.add_argument("--defense_pool", type=str, nargs="+", default=D["defense_pool"], help="Models in defense candidate pool.")
     parser.add_argument("--top_k_patch", type=int, default=D["top_k_patch"], help="Top-k patches averaged for patch-to-image score.")
+    parser.add_argument("--use_attention_reg", action=argparse.BooleanOptionalAction, default=D["use_attention_reg"],
+                        help="Enable PatchGuard attention uniformity regularization.")
+    parser.add_argument("--reg_alpha", type=float, default=D["reg_alpha"], help="Attention regularization weight.")
 
     return parser
 

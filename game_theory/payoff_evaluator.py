@@ -8,7 +8,7 @@ Constructs the complete empirical payoff table across defense experts
 import itertools
 import numpy as np
 import torch
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from configs.default_config import DEFAULT_CONFIG
 from .aggregator import EnsembleExpert
@@ -19,7 +19,7 @@ from attacks.attack_suite import (
     generate_mim_adversarial,
     generate_ae_saga_adversarial
 )
-from datasets.utils import get_auc
+from datasets.utils import get_auc, patchify, label_patch
 
 
 def evaluate_defense_under_attack(defense_model: torch.nn.Module,
@@ -38,6 +38,12 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
     for m in attack_models:
         m.eval()
 
+    # Force 'both' mode during game evaluation to ensure image_auroc is always computed
+    original_mode = getattr(defense_model, 'mode', mode)
+    if hasattr(defense_model, 'set_mode'):
+        defense_model.set_mode("both")
+    eval_mode = "both"
+
     total_samples = 0
     correct_samples = 0
     test_scores = []
@@ -50,6 +56,14 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
         masks = batch[2].to(device)
         bs = clean_images.size(0)
 
+        # Compute patch-level masks for patch-guided attacks
+        if masks.dim() == 3:
+            mask_4d = masks.unsqueeze(1)
+        else:
+            mask_4d = masks
+        patch_size = getattr(defense_model, "patch_size", DEFAULT_CONFIG.get("patch_size", 14))
+        patch_masks = label_patch(patchify(mask_4d, patch_size=patch_size)).to(device)
+
         # Generate adversarial perturbed images based on attack_name
         if attack_name == "Clean":
             images_in = clean_images
@@ -58,7 +72,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
-                masks=None,
+                masks=patch_masks,
                 epsilon=epsilon,
                 steps=steps,
                 mode=mode,
@@ -69,21 +83,10 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
-                masks=None,
+                masks=patch_masks,
                 epsilon=epsilon,
                 n_iter=steps,
                 norm="linf",
-                mode=mode
-            )
-        elif attack_name == "APGD_L2":
-            images_in = generate_apgd_adversarial(
-                model=attack_models[0],
-                images=clean_images,
-                labels=labels,
-                masks=None,
-                epsilon=epsilon * 4.0,  # proportional L2 budget
-                n_iter=steps,
-                norm="l2",
                 mode=mode
             )
         elif attack_name == "MIM":
@@ -91,7 +94,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                 model=attack_models[0],
                 images=clean_images,
                 labels=labels,
-                masks=None,
+                masks=patch_masks,
                 epsilon=epsilon,
                 steps=steps,
                 mode=mode
@@ -101,7 +104,7 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                 models=attack_models,
                 images=clean_images,
                 labels=labels,
-                masks=None,
+                masks=patch_masks,
                 epsilon=epsilon,
                 steps=steps,
                 mode=mode
@@ -112,13 +115,13 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
         with torch.no_grad():
             outputs = defense_model(images_in)
 
-            if mode == "image":
+            if eval_mode == "image":
                 logits = outputs
                 preds = logits.argmax(dim=-1)
                 correct_samples += (preds == labels).sum().item()
                 total_samples += bs
 
-            elif mode == "patch":
+            elif eval_mode == "patch":
                 patch_scores = outputs
                 test_scores.append(patch_scores.cpu())
                 test_labels.append(labels.cpu())
@@ -134,15 +137,19 @@ def evaluate_defense_under_attack(defense_model: torch.nn.Module,
                 test_masks.append(masks.cpu())
 
     results = {}
-    if mode in ["image", "both"]:
+    if eval_mode in ["image", "both"]:
         results["accuracy"] = float(correct_samples / total_samples if total_samples > 0 else 0.0)
 
-    if mode in ["patch", "both"] and len(test_scores) > 0:
+    if eval_mode in ["patch", "both"] and len(test_scores) > 0:
         patches_per_side = getattr(defense_model, "patches_per_side", 16)
         img_auc, pix_auc = get_auc(test_scores, test_labels, test_masks,
                                    patches_per_side=patches_per_side, top_k=top_k)
         results["image_auroc"] = float(img_auc)
         results["pixel_auroc"] = float(pix_auc)
+
+    # Restore original mode
+    if hasattr(defense_model, 'set_mode'):
+        defense_model.set_mode(original_mode)
 
     return results
 
@@ -197,7 +204,7 @@ def run_game_theoretic_evaluation(defense_experts: Dict[str, torch.nn.Module],
     print(f"Attacks ({len(attack_names)}): {attack_names}")
     print("=" * 75)
 
-    primary_metric_key = "image_auroc" if mode == "patch" else "accuracy"
+    primary_metric_key = "image_auroc"
 
     for i, def_name in enumerate(def_list):
         defense_model = defense_strategies[def_name]
