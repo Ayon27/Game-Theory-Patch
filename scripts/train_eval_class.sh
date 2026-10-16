@@ -30,7 +30,7 @@ mkdir -p "${LOGDIR}"
 echo "#### [${CLS}] train -> clean eval -> adv PGD-1000  (run_name=${RUN_NAME}, mode=${TRAINING_MODE}, which=${WHICH}) ####"
 
 echo ">>> [1/3] train ${CLS}"
-RUN_NAME="${RUN_NAME}" DATASET="${DATASET}" TRAINING_MODE="${TRAINING_MODE}" ./scripts/train_dino_class.sh "${CLS}" "${EPOCHS}"
+RUN_NAME="${RUN_NAME}" DATASET="${DATASET}" TRAINING_MODE="${TRAINING_MODE}" STEP_TRAIN="${STEP_TRAIN:-50}" ./scripts/train_dino_class.sh "${CLS}" "${EPOCHS}"
 
 echo ">>> [2/3] clean eval ${CLS}"
 python3 -u run_eval_clean.py --model_name dino --dataset "${DATASET}" --classes "${CLS}" \
