@@ -228,7 +228,6 @@ def main():
     ap = argparse.ArgumentParser(description="Threat-aligned adversarial evaluation (detection + flip attacks)")
     ap = add_common_cli_arguments(ap)
     src = ap.add_argument_group("checkpoint source")
-    src.add_argument("--run_name", type=str, default=None)
     src.add_argument("--which", type=str, default="last", choices=["last", "ema"])
     src.add_argument("--baseline", type=str, default=None, choices=["patchguard"])
     src.add_argument("--checkpoint_template", type=str, default=None)
