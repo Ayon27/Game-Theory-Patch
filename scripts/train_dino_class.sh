@@ -22,8 +22,9 @@ LR="${4:-0.00004}"
 BETA="${5:-2.0}"
 DATASET="${DATASET:-visa}"
 RUN_NAME="${RUN_NAME:-dino_trades}"
-mkdir -p logs
-LOG="logs/train_${RUN_NAME}_${DATASET}_${CLASS_NAME}_$(date +%Y%m%d_%H%M%S).log"
+LOGDIR="logs/${RUN_NAME}"
+mkdir -p "${LOGDIR}"
+LOG="${LOGDIR}/train_${DATASET}_${CLASS_NAME}_$(date +%Y%m%d_%H%M%S).log"
 
 echo ">>> Training ${CLASS_NAME} -> checkpoints/runs/${RUN_NAME}/${DATASET}_${CLASS_NAME} (log: ${LOG})"
 python3 -u run_adv_training.py \

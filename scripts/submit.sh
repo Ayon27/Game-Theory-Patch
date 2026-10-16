@@ -2,13 +2,15 @@
 # ==============================================================================
 # Submit one SLURM job (same resources as the existing ondemand jobs).
 #   scripts/submit.sh <job_name> <hours> <command ...>
-# Logs: logs/slurm/<job_name>-<jobid>.out
+# Logs: logs/<RUN_NAME>/slurm/<job_name>-<jobid>.out  (or logs/slurm/ if RUN_NAME unset)
 # Set DRY_RUN=1 to print the sbatch script instead of submitting.
 # ==============================================================================
 set -euo pipefail
 NAME="$1"; HOURS="$2"; shift 2
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-mkdir -p "${ROOT}/logs/slurm"
+# SLURM stdout/stderr go under logs/<RUN_NAME>/slurm/ when RUN_NAME is set, else logs/slurm/.
+SLURM_LOGDIR="${ROOT}/logs/${RUN_NAME:+${RUN_NAME}/}slurm"
+mkdir -p "${SLURM_LOGDIR}"
 # Branch the job must run on. Hardcoded: all runs must use the loss/eval fix branch.
 EXPECT_BRANCH="fix/loss-eval"
 # Ensure the working tree is on EXPECT_BRANCH, switching to it if needed.
@@ -31,8 +33,8 @@ SCRIPT=$(cat <<EOF
 #SBATCH -G 1
 #SBATCH -t ${HOURS}:00:00
 #SBATCH --job-name=${NAME}
-#SBATCH -o ${ROOT}/logs/slurm/${NAME}-%j.out
-#SBATCH -e ${ROOT}/logs/slurm/${NAME}-%j.err
+#SBATCH -o ${SLURM_LOGDIR}/${NAME}-%j.out
+#SBATCH -e ${SLURM_LOGDIR}/${NAME}-%j.err
 cd ${ROOT}
 $(for v in RUN_NAME DATASET WHICH EPOCHS CLASSES SKIP_EXISTING EXTRA_ARGS PARTITION; do
     [ -n "${!v+x}" ] && printf 'export %s=%q\n' "$v" "${!v}"

@@ -22,6 +22,10 @@ RUN_NAME="${RUN_NAME:-dino_trades}"
 WHICH="${WHICH:-ema}"
 [ "${SKIP_EXISTING:-0}" = "1" ] && export EXTRA_ARGS="${EXTRA_ARGS:-} --skip_existing"
 
+# All logs for this run live under logs/<RUN_NAME>/ so post-loss-fix runs are unmistakable.
+LOGDIR="logs/${RUN_NAME}"
+mkdir -p "${LOGDIR}"
+
 echo "#### [${CLS}] train -> clean eval -> adv PGD-1000  (run_name=${RUN_NAME}, which=${WHICH}) ####"
 
 echo ">>> [1/3] train ${CLS}"
@@ -30,7 +34,7 @@ RUN_NAME="${RUN_NAME}" DATASET="${DATASET}" ./scripts/train_dino_class.sh "${CLS
 echo ">>> [2/3] clean eval ${CLS}"
 python3 -u run_eval_clean.py --model_name dino --dataset "${DATASET}" --classes "${CLS}" \
     --run_name "${RUN_NAME}" --which "${WHICH}" --top_k_patch 5 \
-    --log_file "logs/eval_clean_${RUN_NAME}_${DATASET}_${CLS}.log"
+    --log_file "${LOGDIR}/eval_clean_${DATASET}_${CLS}.log"
 
 echo ">>> [3/3] adv eval ${CLS} (PGD-1000, PatchGuard protocol)"
 python3 -u run_eval_adv.py --run_name "${RUN_NAME}" --which "${WHICH}" --model_name dino \
