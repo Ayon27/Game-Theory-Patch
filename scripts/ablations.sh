@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Phase 4: dev ablations on capsules, fryum, candle, macaroni2 (100 epochs, seed 0).
+# Ablations on capsules, fryum, candle, macaroni2 (100 epochs, seed 0).
 # Each run trains, then evaluates with strong PGD-100 (detection + flip) after DONE exists.
-# Usage: experiments/phase4_ablations.sh [RUN_ID ...]      e.g. R1 R2   (default: all)
-#        DRY_RUN=1 experiments/phase4_ablations.sh R2       to preview
+# Usage: scripts/ablations.sh [RUN_ID ...]      e.g. R1 R2   (default: all)
+#        DRY_RUN=1 scripts/ablations.sh R2       to preview
 #
 # Selection rule (fixed in advance): maximize mean over dev classes of
 #   (robust image AUROC + robust pixel AUROC) / 2, subject to a mean clean-image AUROC
-#   drop <= 3 points vs R1.  Pick the config, then run Phase 5.
+#   drop <= 3 points vs R1.  Pick the config, then run scripts/final_runs.sh.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-S=experiments/submit.sh
+S=scripts/submit.sh
 DEV="capsules fryum candle macaroni2"
 COMMON="--model_name dino --epochs 100 --train_batch_size 32 --optimizer adamw --lr 4e-5 --seed 0 --beta 2.0"
 
 declare -A R
-R[R1]="--training_mode trades --inner_obj kl --use_attention_reg --reg_type kl_uniform --anomaly_gen legacy --no-ema"
-R[R2]="--training_mode trades --inner_obj kl+threat --use_attention_reg --anomaly_gen legacy --no-ema"
+R[R1]="--training_mode trades --inner_obj kl --lambda_img 1 --lambda_score 0 --use_attention_reg --reg_type kl_uniform --anomaly_gen legacy --no-ema"
+R[R2]="--training_mode trades --inner_obj kl+threat --lambda_img 1 --lambda_score 0 --use_attention_reg --anomaly_gen legacy --no-ema"
 R[R3a]="--training_mode trades --inner_obj kl+threat --use_attention_reg --anomaly_gen legacy --no-ema --lambda_img 0 --lambda_score 1"
 R[R3b]="--training_mode trades --inner_obj kl+threat --use_attention_reg --anomaly_gen legacy --no-ema --lambda_img 0.25 --lambda_score 1"
 R[R3c]="--training_mode trades --inner_obj kl+threat --use_attention_reg --anomaly_gen legacy --no-ema --lambda_img 1 --lambda_score 1"

@@ -28,7 +28,6 @@ weights/
 
 # Logs and training outputs
 logs/
-scripts/
 *.log
 *.tlog
 *.logt

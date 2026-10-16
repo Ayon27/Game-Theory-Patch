@@ -69,7 +69,7 @@ DEFAULT_CONFIG = {
     "lr": 0.001,                           # Learning rate
     "optimizer": "sgd",                    # 'sgd' (DM-Improves-AT with Nesterov) or 'adamw'
     "weight_decay": 5e-4,                  # Optimizer weight decay (0 on BN/biases)
-    "beta": 5.0,                           # TRADES trade-off parameter (DM-Improves-AT standard: 5.0)
+    "beta": 2.0,                           # TRADES trade-off parameter (DM-Improves-AT standard: 5.0)
     "ls": 0.1,                             # Label smoothing parameter (DM-Improves-AT standard: 0.1)
     "pos_weight": 3.0,                     # Positive class weight for spatial patch BCE (balanced for anomaly recall)
     "clip_grad": 1.0,                      # Gradient clipping max norm
@@ -106,10 +106,10 @@ DEFAULT_CONFIG = {
     "reg_on_adv": False,                   # Also regularize attention on the adversarial forward (PatchGuard does)
 
     # ─── Multi-task TRADES loss (training/losses.py) ───
-    "inner_obj": "kl",                     # Inner max: 'kl' (TRADES), 'threat' (detection+flip), 'kl+threat'
-    "lambda_img": 1.0,                     # Weight of image-head KL in the robust term
+    "inner_obj": "kl+threat",                     # Inner max: 'kl' (TRADES), 'threat' (detection+flip), 'kl+threat'
+    "lambda_img": 0.25,                     # Weight of image-head KL in the robust term
     "lambda_patch": 1.0,                   # Weight of mean patch Bernoulli KL
-    "lambda_score": 0.0,                   # Weight of Bernoulli KL on the top-k image score
+    "lambda_score": 1.0,                   # Weight of Bernoulli KL on the top-k image score
     "img_clean_weight": 1.0,               # Weight of the clean image-head CE
     "detach_clean_target": False,          # TRADES / DM-AT do not detach the clean side of the KL
     "class_adaptive_beta": False,          # Per-class beta table (tuned on test results; off for clean comparisons)

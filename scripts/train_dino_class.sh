@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Train one class: DINOv2 ViT-S + multi-task TRADES (threat-aligned inner max,
+# attention regularizer, EMA, foreground-aware pseudo-anomalies).
+# Output: checkpoints/runs/<RUN_NAME>/<DATASET>_<CLASS>/{last.pth, ema.pth, config.json, metrics.jsonl, DONE}
+#
+# Usage: ./scripts/train_dino_class.sh <CLASS> [EPOCHS] [BATCH_SIZE] [LR] [BETA]
+#   env: RUN_NAME (default dino_trades), DATASET (visa), EXTRA_ARGS (extra CLI flags)
+# ==============================================================================
+set -eo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+if [ "${CONDA_DEFAULT_ENV:-}" != "torch311" ]; then
+    command -v module &> /dev/null && module load conda/latest 2>/dev/null || true
+    source /work/pi_kaleel_mahmood_uri_edu/syed_uri/.conda/envs/torch311/bin/activate 2>/dev/null \
+        || { eval "$(conda shell.bash hook 2>/dev/null)"; conda activate torch311; }
+fi
+
+CLASS_NAME="${1:?usage: $0 <CLASS> [EPOCHS] [BATCH_SIZE] [LR] [BETA]}"
+EPOCHS="${2:-300}"
+BATCH_SIZE="${3:-32}"
+LR="${4:-0.00004}"
+BETA="${5:-2.0}"
+DATASET="${DATASET:-visa}"
+RUN_NAME="${RUN_NAME:-dino_trades}"
+mkdir -p logs
+LOG="logs/train_${RUN_NAME}_${DATASET}_${CLASS_NAME}_$(date +%Y%m%d_%H%M%S).log"
+
+echo ">>> Training ${CLASS_NAME} -> checkpoints/runs/${RUN_NAME}/${DATASET}_${CLASS_NAME} (log: ${LOG})"
+python3 -u run_adv_training.py \
+    --model_name dino --dataset "${DATASET}" --class_name "${CLASS_NAME}" \
+    --epochs "${EPOCHS}" --train_batch_size "${BATCH_SIZE}" --lr "${LR}" --beta "${BETA}" \
+    --optimizer adamw --training_mode trades \
+    --inner_obj kl+threat --lambda_img 0.25 --lambda_patch 1.0 --lambda_score 1.0 \
+    --use_attention_reg --reg_type kl_uniform --reg_alpha 1.0 \
+    --ema --anomaly_gen fgaware --top_k_patch 5 \
+    --run_name "${RUN_NAME}" ${EXTRA_ARGS:-} 2>&1 | tee -a "${LOG}"

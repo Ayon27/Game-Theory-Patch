@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Phase 5: full runs (12 classes) and the final attack suite.
-#   experiments/phase5_final.sh train  "<chosen trades flags>"   -> ours x 3 seeds + B2 x 1 seed
-#   experiments/phase5_final.sh eval                              -> final suite on every finished run
+# Full runs (12 classes) and the final attack suite.
+#   scripts/final_runs.sh train  "<chosen trades flags>"   -> ours x 3 seeds + B2 x 1 seed
+#   scripts/final_runs.sh eval                              -> final suite on every finished run
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-S=experiments/submit.sh
+S=scripts/submit.sh
 CLASSES="candle capsules cashew chewinggum fryum macaroni1 macaroni2 pcb1 pcb2 pcb3 pcb4 pipe_fryum"
 COMMON="--model_name dino --epochs 300 --train_batch_size 32 --optimizer adamw --lr 4e-5"
 B2="--training_mode patchguard --use_attention_reg --reg_type kl_uniform --anomaly_gen fgaware --ema --seed 0"
 
 case "${1:-}" in
   train)
-    OURS="${2:?pass the chosen trades flags from Phase 4}"
+    OURS="${2:?pass the chosen trades flags from the ablations}"
     for CLS in $CLASSES; do
       for SEED in 0 1 2; do
         $S "p5_ours_s${SEED}_${CLS}" 96 python3 -u run_adv_training.py $COMMON $OURS --seed $SEED \

@@ -43,10 +43,10 @@ python run_eval_adv.py --baseline patchguard --class_name all --protocol pg --st
 python run_eval_adv.py --run_name v0_noreg --model_name dino --class_name all
 python tools/summarize_results.py <tag> [<tag> ...]
 
-# Experiment launchers (SLURM; DRY_RUN=1 to preview)
-experiments/phase1_baseline_eval.sh
-experiments/phase4_ablations.sh R1 R2 R3a R3b R3c B2
-experiments/phase5_final.sh train "<chosen flags>" ; experiments/phase5_final.sh eval
+# Launchers (SLURM; DRY_RUN=1 to preview)
+scripts/eval_baselines.sh
+scripts/ablations.sh R1 R2 R3a R3b R3c B2
+scripts/final_runs.sh train "<chosen flags>" ; scripts/final_runs.sh eval
 
 # Tests
 python tests/test_pipeline.py

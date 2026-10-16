@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Submit one SLURM job (same resources as the existing ondemand jobs).
-#   experiments/submit.sh <job_name> <hours> <command ...>
+#   scripts/submit.sh <job_name> <hours> <command ...>
 # Logs: logs/slurm/<job_name>-<jobid>.out
 # Set DRY_RUN=1 to print the sbatch script instead of submitting.
 # ==============================================================================

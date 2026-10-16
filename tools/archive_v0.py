@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Phase 0: archive finished pre-fix DINO checkpoints as the "v0_noreg" ablation run.
+Archive finished pre-fix DINO checkpoints as the "v0_noreg" ablation run.
 
 The pre-fix code never applied the attention regularizer, so these checkpoints are
 TRADES-without-attention-reg (alpha = 0). A class is archived only when its training

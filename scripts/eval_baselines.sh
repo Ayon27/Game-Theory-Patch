@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Phase 1 exit criterion: first honest table.
+# Baseline table: pre-fix checkpoints (v0_noreg) and PatchGuard released weights.
 #   v0_noreg (pre-fix checkpoints = alpha=0 ablation) and PatchGuard's released weights,
 #   under identical attacks: strong PGD-100 (2 restarts) and PatchGuard-protocol PGD-1000.
-# Usage: experiments/phase1_baseline_eval.sh            (DRY_RUN=1 to preview)
+# Usage: scripts/eval_baselines.sh            (DRY_RUN=1 to preview)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-S=experiments/submit.sh
+S=scripts/submit.sh
 CLASSES="candle capsules cashew chewinggum fryum macaroni1 macaroni2 pcb1 pcb2 pcb3 pcb4 pipe_fryum"
 
 for SRC in "--run_name v0_noreg --model_name dino" "--baseline patchguard"; do
