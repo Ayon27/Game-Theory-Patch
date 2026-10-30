@@ -73,7 +73,8 @@ class ExpertWrapper(nn.Module):
 
     @property
     def supports_attention_reg(self) -> bool:
-        return hasattr(self.model, "get_attention_regularization_loss")
+        return (hasattr(self.model, "get_attention_regularization_loss")
+                and bool(getattr(self.model, "supports_attention_reg", True)))
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor):
@@ -278,11 +279,15 @@ def get_model(model_name: str = DEFAULT_CONFIG["model_name"],
             raise ValueError(f"Unknown training_type '{training_type}' for WRN. Must be 'standard' or 'ramp'.")
 
     elif model_name in ["dino", "patchguard"]:
+        # dino_hf_path / dino_freeze -> build_dino_model(hf_path=..., freeze=...)
+        dino_kwargs = {k[len("dino_"):]: v for k, v in model_kwargs.items()
+                       if k.startswith("dino_") and v is not None}
         base_model = build_dino_model(
             image_size=image_size,
             mode=mode,
             pretrained=pretrained,
-            device=device
+            device=device,
+            **dino_kwargs,
         )
         display_name = "DINO-RAMP" if training_type == "ramp" else "DINO"
 

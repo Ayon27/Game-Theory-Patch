@@ -86,3 +86,4 @@ Thumbs.db
 
 # Misc
 *.tex
+tests/

@@ -30,7 +30,9 @@ VISA_CLASSES = [
     "pcb2", "pcb3", "pcb4", "pipe_fryum"
 ]
 
-# Classes with subtle/tiny defects where high beta (5.0) causes representation collapse
+# Per-class beta for subtle/tiny defects. WARNING: these values were chosen from TEST-SET
+# results, so any run using --class_adaptive_beta leaks test information into training.
+# Off by default; do not use it for reported numbers.
 SUBTLE_ANOMALY_BETA = {
     "visa": {
         "capsules": 1.5,
@@ -57,6 +59,8 @@ DEFAULT_CONFIG = {
 
     # ─── Model & Task Formulation ───
     "model_name": "wrn",                   # Architecture: 'wrn', 'cait', 'dino'
+    "dino_hf_path": "vit_small_patch14_dinov2.lvd142m",  # timm DINOv2 backbone (register variants supported)
+    "dino_freeze": "embed",                # 'none' (all trainable), 'embed' (patch+pos embed, if pretrained), 'backbone'
     "training_type": "standard",           # Adversarial training type: 'standard', 'ramp'
     "mode": "both",                        # 'image' (2-class logits), 'patch' (patch scores), or 'both'
     "num_classes": 2,                      # Binary anomaly classification: 0=normal, 1=anomaly
@@ -102,7 +106,8 @@ DEFAULT_CONFIG = {
     "top_k_patch": 5,                      # Top-k patches averaged for patch-to-image score (5 matches PatchGuard paper)
     "use_attention_reg": True,             # PatchGuard Attention Uniformity Regularization (ViT defense)
     "reg_alpha": 1.0,                      # Attention regularization loss weight (PatchGuard standard: 1.0)
-    "reg_type": "kl_uniform",              # 'kl_uniform' (PatchGuard code), 'relu_uniform' (old), 'inv_mass' (paper Eq. 4)
+    "reg_type": "kl_uniform",              # 'kl_uniform' (PatchGuard code, ~1e-4 in practice), 'kl_uniform_row' (per-row KL, N x larger),
+                                           # 'relu_uniform' (old), 'inv_mass' (paper Eq. 4)
     "reg_on_adv": False,                   # Also regularize attention on the adversarial forward (PatchGuard does)
 
     # ─── Multi-task TRADES loss (training/losses.py) ───
@@ -111,8 +116,12 @@ DEFAULT_CONFIG = {
     "lambda_patch": 1.0,                   # Weight of mean patch Bernoulli KL
     "lambda_score": 1.0,                   # Weight of Bernoulli KL on the top-k image score
     "img_clean_weight": 1.0,               # Weight of the clean image-head CE
-    "detach_clean_target": False,          # TRADES / DM-AT do not detach the clean side of the KL
-    "class_adaptive_beta": False,          # Per-class beta table (tuned on test results; off for clean comparisons)
+    "detach_clean_target": False,          # TRADES / DM-AT do not detach the clean side of the KL (applies to trades and ramp)
+    "class_adaptive_beta": False,          # Per-class beta table (TEST-SET tuned -> leakage; keep off for reported numbers)
+    "inner_train_mode": False,             # Inner maximization in train mode (dropout on). False = eval mode, as in TRADES
+    "rank_weight": 0.0,                    # Pairwise ranking loss on the ATTACKED detection score (0 = off); joint batch
+    "rank_margin": 1.0,                    # Margin in logits: softplus(S_normal_adv - S_anomalous_adv + margin)
+    "adv_bce_weight": 0.0,                 # Patch BCE on the attacked images with true masks (PatchGuard-style); 0 = off
     "ema": True,                           # Exponential weight averaging (DM-Improves-AT)
     "ema_decay": 0.995,
     "ema_warmup_frac": 0.025,
@@ -133,7 +142,7 @@ DEFAULT_CONFIG = {
     "ramp_eps_source": 8.0 / 255.0,        # RAMP source epsilon budget (8/255)
     "ramp_eps_target": 255.0,              # RAMP target epsilon budget (255.0 on 224x224)
     "ramp_lbd": 1.5,                       # RAMP logit-pairing loss weight (lambda)
-    "ramp_beta": 6.0,                      # RAMP robust TRADES loss weight (beta)
+    "ramp_beta": 6.0,                      # RAMP robust loss weight; replaces --beta when training_mode=ramp
     "ramp_inner_obj": "ce",                # RAMP inner attack objective ('ce', 'threat', 'detection+flip')
     "ramp_attack": "pgd",                  # Attack method during training ('pgd' or 'apgd')
     "ramp_gp": False,                      # Enable Gradient Projection parameter merging (optional)
@@ -172,6 +181,9 @@ def add_common_cli_arguments(parser):
 
     # Model & Task Formulation
     parser.add_argument("--model_name", type=str, default=D["model_name"], help="Model architecture ('wrn', 'dino').")
+    parser.add_argument("--dino_hf_path", type=str, default=D["dino_hf_path"], help="timm DINOv2 backbone name.")
+    parser.add_argument("--dino_freeze", type=str, default=D["dino_freeze"], choices=["none", "embed", "backbone"],
+                        help="DINO backbone freezing: none | embed (patch+pos embed, if pretrained) | backbone.")
     parser.add_argument("--training_type", type=str, default=D["training_type"], choices=["standard", "ramp"], help="Training type.")
     parser.add_argument("--mode", type=str, default=D["mode"], choices=["image", "patch", "both"], help="Output mode.")
     parser.add_argument("--num_classes", type=int, default=D["num_classes"], help="Number of classes.")
@@ -220,7 +232,8 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--use_attention_reg", action=argparse.BooleanOptionalAction, default=D["use_attention_reg"],
                         help="Enable PatchGuard attention uniformity regularization.")
     parser.add_argument("--reg_alpha", type=float, default=D["reg_alpha"], help="Attention regularization weight.")
-    parser.add_argument("--reg_type", type=str, default=D["reg_type"], choices=["kl_uniform", "relu_uniform", "inv_mass"])
+    parser.add_argument("--reg_type", type=str, default=D["reg_type"],
+                        choices=["kl_uniform", "kl_uniform_row", "relu_uniform", "inv_mass"])
     parser.add_argument("--reg_on_adv", action=argparse.BooleanOptionalAction, default=D["reg_on_adv"])
 
     # Multi-task TRADES loss
@@ -232,7 +245,15 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--lambda_score", type=float, default=D["lambda_score"])
     parser.add_argument("--img_clean_weight", type=float, default=D["img_clean_weight"])
     parser.add_argument("--detach_clean_target", action=argparse.BooleanOptionalAction, default=D["detach_clean_target"])
-    parser.add_argument("--class_adaptive_beta", action=argparse.BooleanOptionalAction, default=D["class_adaptive_beta"])
+    parser.add_argument("--class_adaptive_beta", action=argparse.BooleanOptionalAction, default=D["class_adaptive_beta"],
+                        help="Per-class beta table. It was tuned on TEST results: do not use for reported numbers.")
+    parser.add_argument("--inner_train_mode", action=argparse.BooleanOptionalAction, default=D["inner_train_mode"],
+                        help="Run the inner maximization in train mode (dropout active). Default: eval mode.")
+    parser.add_argument("--rank_weight", type=float, default=D["rank_weight"],
+                        help="Weight of the pairwise ranking loss on the attacked detection score (trades/ramp).")
+    parser.add_argument("--rank_margin", type=float, default=D["rank_margin"], help="Ranking-loss margin in logits.")
+    parser.add_argument("--adv_bce_weight", type=float, default=D["adv_bce_weight"],
+                        help="Weight of the patch BCE on attacked images with true masks (trades/ramp).")
     parser.add_argument("--ema", action=argparse.BooleanOptionalAction, default=D["ema"])
     parser.add_argument("--ema_decay", type=float, default=D["ema_decay"])
     parser.add_argument("--ema_warmup_frac", type=float, default=D["ema_warmup_frac"])
@@ -248,7 +269,8 @@ def add_common_cli_arguments(parser):
     parser.add_argument("--ramp_eps_source", type=float, default=D["ramp_eps_source"], help="RAMP source epsilon budget.")
     parser.add_argument("--ramp_eps_target", type=float, default=D["ramp_eps_target"], help="RAMP target epsilon budget.")
     parser.add_argument("--ramp_lbd", type=float, default=D["ramp_lbd"], help="RAMP logit pairing loss weight.")
-    parser.add_argument("--ramp_beta", type=float, default=D["ramp_beta"], help="RAMP robust loss weight.")
+    parser.add_argument("--ramp_beta", type=float, default=D["ramp_beta"],
+                        help="RAMP robust loss weight (used instead of --beta when --training_mode ramp).")
     parser.add_argument("--ramp_inner_obj", type=str, default=D["ramp_inner_obj"], help="RAMP inner attack objective.")
     parser.add_argument("--ramp_attack", type=str, default=D["ramp_attack"], choices=["pgd", "apgd"], help="RAMP attack method.")
     parser.add_argument("--ramp_gp", action=argparse.BooleanOptionalAction, default=D["ramp_gp"], help="Enable RAMP Gradient Projection.")

@@ -2,11 +2,13 @@
 DINOv2 ViT Baseline (PatchGuard Architecture)
 =============================================
 Retained as the baseline expert in the defense pool.
-Uses a frozen or fine-tuned DINOv2 Vision Transformer feature extractor
-coupled with a spatial Transformer Discriminator.
+DINOv2 Vision Transformer feature extractor (pretrained or from scratch; backbone
+freezing selectable with `freeze`) coupled with a spatial Transformer Discriminator.
 """
 
 import math
+import types
+
 import timm
 import torch
 import torch.nn as nn
@@ -15,26 +17,44 @@ import torch.nn.functional as F
 from configs.default_config import DEFAULT_CONFIG
 from .model_utils import attention_weighted_pooling
 
+FREEZE_CHOICES = ("none", "embed", "backbone")
 
-def _attn_forward_wrapper(attn_obj):
-    def forward_impl(x, attn_mask=None):
-        B, N, C = x.shape
-        qkv = attn_obj.qkv(x).reshape(B, N, 3, attn_obj.num_heads, C // attn_obj.num_heads).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
-        attn = (q @ k.transpose(-2, -1)) * attn_obj.scale
-        attn = attn.softmax(dim=-1)
-        attn = attn_obj.attn_drop(attn)
-        attn_obj.attn_map = attn
-        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
-        x = attn_obj.proj(x)
-        x = attn_obj.proj_drop(x)
-        return x
-    return forward_impl
+
+def _attn_forward_with_map(self, x, attn_mask=None):
+    """
+    Replacement for timm `Attention.forward` on the regularized layers.
+
+    Bound per module with `types.MethodType`, so `copy.deepcopy` (EMA) rebinds it to the
+    copied module. A closure would keep pointing at the original module's weights.
+
+    `self.store_attn` is set by DINOFeatureExtractor.forward:
+      False -> timm's own forward (fused SDPA when available); nothing is cached.
+      True  -> explicit softmax attention (PatchGuard's formulation), cached in `self.attn_map`.
+    """
+    if not getattr(self, "store_attn", False):
+        self.attn_map = None
+        if attn_mask is None:
+            return type(self).forward(self, x)
+        return type(self).forward(self, x, attn_mask=attn_mask)
+    B, N, C = x.shape
+    qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+    q, k, v = qkv.unbind(0)
+    q, k = self.q_norm(q), self.k_norm(k)
+    attn = (q @ k.transpose(-2, -1)) * self.scale
+    if attn_mask is not None:
+        attn = attn + attn_mask
+    attn = attn.softmax(dim=-1)
+    attn = self.attn_drop(attn)
+    self.attn_map = attn
+    x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+    x = self.proj(x)
+    x = self.proj_drop(x)
+    return x
 
 
 class DINOFeatureExtractor(nn.Module):
     def __init__(self,
-                 hf_path: str = "vit_small_patch14_dinov2.lvd142m",
+                 hf_path: str = DEFAULT_CONFIG["dino_hf_path"],
                  feature_layer_indices: list = None,
                  reg_layer_indices: list = None,
                  image_size: int = DEFAULT_CONFIG["image_size"],
@@ -59,14 +79,19 @@ class DINOFeatureExtractor(nn.Module):
         self.embed_dim = len(self.feature_layer_indices) * self.pretrained_model.embed_dim
         self.patch_size = self.pretrained_model.patch_embed.patch_size[0]
         self.num_patches = (image_size // self.patch_size) ** 2
-        self.start_index = 1
+        # CLS + register tokens (e.g. 5 for *_reg4_dinov2). Patch tokens start after them,
+        # both in the token sequence and in the attention maps.
+        self.num_prefix_tokens = int(getattr(self.pretrained_model, "num_prefix_tokens", 1))
+        self.start_index = self.num_prefix_tokens
 
-        indices = set(self.feature_layer_indices + self.reg_layer_indices)
-        for i in indices:
-            if i - 1 < len(self.pretrained_model.blocks):
-                self.pretrained_model.blocks[i - 1].attn.forward = _attn_forward_wrapper(
-                    self.pretrained_model.blocks[i - 1].attn
-                )
+        n_blocks = len(self.pretrained_model.blocks)
+        bad = [i for i in set(self.feature_layer_indices + self.reg_layer_indices) if not 1 <= i <= n_blocks]
+        if bad:
+            raise ValueError(f"Layer indices {bad} out of range 1..{n_blocks} for {hf_path}")
+        for i in self.reg_layer_indices:
+            attn = self.pretrained_model.blocks[i - 1].attn
+            attn.store_attn = False
+            attn.forward = types.MethodType(_attn_forward_with_map, attn)
 
     def forward(self, x: torch.Tensor, use_reg: bool = False):
         x = (x - self.mu) / self.std
@@ -77,16 +102,21 @@ class DINOFeatureExtractor(nn.Module):
 
         out = []
         attention_weights = []
+        p = self.start_index
 
         for idx, layer in enumerate(self.pretrained_model.blocks, start=1):
+            cache = use_reg and idx in self.reg_layer_indices
+            if idx in self.reg_layer_indices:
+                layer.attn.store_attn = cache
             x = layer(x)
             if idx in self.feature_layer_indices:
-                features_layer = self.pretrained_model.norm(x[:, self.start_index:, :])
+                features_layer = self.pretrained_model.norm(x[:, p:, :])
                 out.append(features_layer)
 
-            if use_reg and idx in self.reg_layer_indices:
-                attention_map = layer.attn.attn_map
-                attention_weights.append(attention_map[:, :, 1:, 1:])
+            if cache:
+                attention_weights.append(layer.attn.attn_map[:, :, p:, p:])  # drop CLS / register rows and columns
+                layer.attn.attn_map = None
+                layer.attn.store_attn = False
 
             if idx == max(self.feature_layer_indices):
                 break
@@ -136,19 +166,29 @@ class DINOPatchGuard(nn.Module):
     """
     DINOv2 ViT + Transformer Discriminator Baseline Model.
     Supports both patch-level anomaly scores and calibrated image-level logits.
+
+    freeze:
+      none     : train every backbone parameter (PatchGuard's recipe; it trains from scratch)
+      embed    : freeze patch + positional embeddings, only when `pretrained` (previous default)
+      backbone : freeze the whole ViT; only the discriminator and image head train
     """
     def __init__(self,
-                 hf_path: str = 'vit_small_patch14_dinov2.lvd142m',
+                 hf_path: str = DEFAULT_CONFIG["dino_hf_path"],
                  image_size: int = DEFAULT_CONFIG["image_size"],
                  hidden_dim: int = 2048,
                  dsc_layers: int = 1,
                  dsc_heads: int = 4,
                  mode: str = DEFAULT_CONFIG["mode"],
                  pretrained: bool = DEFAULT_CONFIG["pretrained"],
+                 freeze: str = DEFAULT_CONFIG["dino_freeze"],
                  device: str = DEFAULT_CONFIG["device"]):
         super().__init__()
+        if freeze not in FREEZE_CHOICES:
+            raise ValueError(f"freeze must be one of {FREEZE_CHOICES}, got '{freeze}'")
         self.mode = mode
         self.device = device
+        self.hf_path = hf_path
+        self.freeze = freeze
         self.feature_extractor = DINOFeatureExtractor(
             hf_path=hf_path,
             feature_layer_indices=[12],
@@ -174,13 +214,20 @@ class DINOPatchGuard(nn.Module):
         # Image classification linear head from pooled patch embeddings
         self.image_head = nn.Linear(embed_dim, 2)
 
-        # In the original PatchGuard, the backbone is fine-tuned for adversarial robustness.
-        # We freeze only the base patch embedding and positional embeddings to preserve low-level tokenization.
-        if pretrained:
-            for param in self.feature_extractor.pretrained_model.patch_embed.parameters():
+        vit = self.feature_extractor.pretrained_model
+        if freeze == "backbone":
+            for param in vit.parameters():
                 param.requires_grad = False
-            if hasattr(self.feature_extractor.pretrained_model, 'pos_embed'):
-                self.feature_extractor.pretrained_model.pos_embed.requires_grad = False
+        elif freeze == "embed" and pretrained:
+            for param in vit.patch_embed.parameters():
+                param.requires_grad = False
+            if getattr(vit, "pos_embed", None) is not None:
+                vit.pos_embed.requires_grad = False
+
+    @property
+    def supports_attention_reg(self) -> bool:
+        """The attention regularizer needs trainable backbone attention; False for freeze='backbone'."""
+        return any(p.requires_grad for p in self.feature_extractor.pretrained_model.blocks.parameters())
 
     def set_mode(self, mode: str):
         assert mode in ["image", "patch", "both"], f"Unknown mode: {mode}"
@@ -207,25 +254,36 @@ class DINOPatchGuard(nn.Module):
     def get_attention_regularization_loss(self, reg_type: str = "kl_uniform", delta: float = None) -> torch.Tensor:
         """
         Attention-degree regularizer on the attention maps cached by the last
-        forward(x, use_reg=True). Must be read BEFORE any other forward pass, which
-        overwrites the cache.
+        forward(x, use_reg=True). The cache is consumed: call once per regularized forward,
+        before any other forward pass.
 
-        kl_uniform   : PatchGuard public code (rohban-lab/PatchGuard loss.py, reg_type="KL_divergence"):
-                       sum_l c_l * kl_div(log A_l, U, reduction='mean'), c = (0.005, 0.01, 0.05).
-        relu_uniform : (1/L) sum_l N * mean ReLU(1/N - A_l) (previous implementation in this repo).
-        inv_mass     : PatchGuard paper Eq. 4: 1 / sum A * 1(A <= delta), averaged over the batch.
+        A = softmax attention over patch tokens only (CLS/register rows and columns removed,
+        so rows sum to <= 1), U = 1/N, N = number of patches.
+
+        kl_uniform     : PatchGuard public code (rohban-lab/PatchGuard loss.py, reg_type="KL_divergence"):
+                         sum_l c_l * F.kl_div(log A_l, U, reduction='mean'), c = (0.005, 0.01, 0.05).
+                         F.kl_div(log A, U) is KL(U || A). 'mean' averages over all B*H*N*N entries,
+                         i.e. it equals the per-row KL divided by N (tiny: ~1e-4 in practice).
+        kl_uniform_row : same KL(U || A) and coefficients, averaged over attention rows
+                         (the per-row KL, N times kl_uniform).
+        relu_uniform   : (1/L) sum_l N * mean ReLU(1/N - A_l) (previous implementation in this repo).
+        inv_mass       : PatchGuard paper Eq. 4: 1 / sum A * 1(A <= delta), averaged over the batch.
         """
         weights = getattr(self, "last_attn_weights", None)
         if not weights:
             raise RuntimeError("No cached attention maps: call forward(x, use_reg=True) immediately before.")
+        self.last_attn_weights = None  # consume: release the maps once the loss references them
         n = weights[0].shape[-1]
         delta = delta if delta is not None else 1.0 / n
         reg = 0.0
         for i, w in enumerate(weights):
             w = w.float()  # [B, H, N, N]
+            coef = self.KL_UNIFORM_COEFS[min(i, len(self.KL_UNIFORM_COEFS) - 1)]
             if reg_type == "kl_uniform":
-                coef = self.KL_UNIFORM_COEFS[i] if i < len(self.KL_UNIFORM_COEFS) else self.KL_UNIFORM_COEFS[-1]
                 reg = reg + coef * F.kl_div(torch.log(w + 1e-8), torch.full_like(w, 1.0 / n), reduction="mean")
+            elif reg_type == "kl_uniform_row":
+                kl_rows = ((1.0 / n) * (math.log(1.0 / n) - torch.log(w + 1e-8))).sum(-1)  # [B, H, N]
+                reg = reg + coef * kl_rows.mean()
             elif reg_type == "relu_uniform":
                 reg = reg + F.relu(delta - w).mean() * n / len(weights)
             elif reg_type == "inv_mass":
@@ -239,12 +297,16 @@ class DINOPatchGuard(nn.Module):
 def build_dino_model(image_size: int = DEFAULT_CONFIG["image_size"],
                      mode: str = DEFAULT_CONFIG["mode"],
                      pretrained: bool = DEFAULT_CONFIG["pretrained"],
-                     device: str = DEFAULT_CONFIG["device"]) -> DINOPatchGuard:
+                     device: str = DEFAULT_CONFIG["device"],
+                     hf_path: str = DEFAULT_CONFIG["dino_hf_path"],
+                     freeze: str = DEFAULT_CONFIG["dino_freeze"]) -> DINOPatchGuard:
     """Builds and returns the DINOv2 baseline model."""
     model = DINOPatchGuard(
+        hf_path=hf_path,
         image_size=image_size,
         mode=mode,
         pretrained=pretrained,
+        freeze=freeze,
         device=device
     )
     return model.to(device)

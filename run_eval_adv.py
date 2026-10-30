@@ -7,8 +7,11 @@ patch logits). Pixel AUROC is reported under PatchGuard's FLIP (localization) at
 Optionally the image head is evaluated under the HEAD attack.
 
 Protocols
-  pg     : exact PatchGuard protocol -- no random start, alpha = 2.5*eps/T, last iterate.
-  strong : random start, alpha = --step_size (default 2/255), --restarts R, per-sample best iterate.
+  pg     : PatchGuard's PGD settings -- no random start, alpha = 2.5*eps/T, last iterate.
+           Not identical to PatchGuard's reported numbers: they score image AUROC under their
+           patch (flip-style) attack, here it is scored under the detection attack; their code
+           smooths with sigma=6/radius=7 and top_k=3 (paper: k=5), defaults here are 4/5 and 5.
+  strong : random start, alpha = --attack_step_size (default 2/255), --restarts R, per-sample best iterate.
 
 Attacks: pgd, apgd, square (black-box). A per-sample worst case across all requested
 attacks is also reported ("worst").
@@ -36,7 +39,6 @@ import traceback
 from pathlib import Path
 from typing import Dict, List
 
-import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 
@@ -51,7 +53,7 @@ from models.model_utils import PATCHGUARD_KEY_MAP, PATCHGUARD_ALLOW_MISSING  # n
 from attacks.attack_suite import (  # noqa: E402
     attack_objective, generate_pgd_adversarial, generate_apgd_adversarial, generate_square_adversarial,
 )
-from utils import resolve_target_classes, cleanup_gpu, setup_logger  # noqa: E402
+from utils import resolve_target_classes, cleanup_gpu, setup_logger, write_eval_summary  # noqa: E402
 
 # Which metric each objective's attack is reported for.
 OBJECTIVE_METRIC = {"detection": "image_auroc", "flip": "pixel_auroc", "head": "head_auroc"}
@@ -73,7 +75,8 @@ def resolve_checkpoint(args, dataset: str, cls: str, logger) -> Dict:
         if not (run_dir / "DONE").exists():
             raise FileNotFoundError(f"{run_dir} has no DONE marker (training unfinished or missing)")
         ckpt = run_dir / f"{args.which}.pth"
-        return {"path": str(ckpt), "kind": "ours"}
+        run_cfg = json.loads((run_dir / "config.json").read_text()) if (run_dir / "config.json").exists() else {}
+        return {"path": str(ckpt), "kind": "ours", "run_config": run_cfg}
     if args.baseline == "patchguard":
         ckpt = root / "baselines" / "patchguard" / f"patchguard_{dataset}_{cls}.pth"
         return {"path": str(ckpt), "kind": "patchguard"}
@@ -88,6 +91,10 @@ def resolve_checkpoint(args, dataset: str, cls: str, logger) -> Dict:
 
 def build_model(args, config, ckpt: Dict, device: str):
     is_pg = ckpt["kind"] == "patchguard"
+    # The backbone architecture must match training; take it from the run's config.json.
+    hf_path = ckpt.get("run_config", {}).get("dino_hf_path") or config["dino_hf_path"]
+    if is_pg:
+        hf_path = DEFAULT_CONFIG["dino_hf_path"]  # PatchGuard's released weights
     model = get_model(
         model_name="dino" if is_pg else args.model_name,
         training_type=config.get("training_type", DEFAULT_CONFIG["training_type"]),
@@ -97,6 +104,7 @@ def build_model(args, config, ckpt: Dict, device: str):
         strict=True,
         key_map=PATCHGUARD_KEY_MAP if is_pg else None,
         allow_missing=PATCHGUARD_ALLOW_MISSING if is_pg else (),
+        dino_hf_path=hf_path,
     )
     model.eval()
     for p in model.parameters():
@@ -316,15 +324,10 @@ def main():
             logger.error(traceback.format_exc())
 
     if summary:
-        keys = ["image_auroc", "pixel_auroc"]
-        mean = {
-            "clean": {k: round(float(np.mean([r["clean"][k] for r in summary.values()])), 2) for k in keys},
-            "robust": {k: round(float(np.mean([r["headline"][k] for r in summary.values() if k in r["headline"]])), 2)
-                       for k in keys if any(k in r["headline"] for r in summary.values())},
-            "classes": list(summary.keys()),
-        }
-        (out_dir / "summary.json").write_text(json.dumps(mean, indent=2))
-        logger.info(f"MEAN over {len(summary)} classes: clean {mean['clean']} | robust {mean['robust']}")
+        # Aggregate every per-class file in out_dir, not just this invocation's classes.
+        mean = write_eval_summary(out_dir)
+        logger.info(f"MEAN over {mean['n_classes']} classes in {out_dir.name}: clean {mean['clean']} | "
+                    f"robust {mean['robust']}" + (f" | WARNING: {mean['warning']}" if "warning" in mean else ""))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,12 @@ extended to dense anomaly detection:
              + lambda_score * KL( Bern(sig S(x))     || Bern(sig S(x_adv)) ),   S = mean top-k patch logits
     R_attn   = attention-degree regularizer (PatchGuard), on the clean forward (and optionally x_adv)
 
+Optional detection terms on the attacked outputs (off by default, see detection_terms):
+    + rank_weight    * mean_{i normal, j anomalous} softplus(S(x_i_adv) - S(x_j_adv) + margin)
+    + adv_bce_weight * wBCE(s(x_adv), m)
+The ranking term needs normal and pseudo-anomalous images in one batch; train_epoch then
+runs one joint batch instead of two half-weighted branches (same average loss, 2x memory).
+
 x_adv comes from the inner maximization selected by `inner_obj`:
     kl         : maximize the same (lambda-weighted) robust term (standard TRADES)
     threat     : maximize the evaluation threat (detection + flip objectives)
@@ -20,6 +26,10 @@ x_adv comes from the inner maximization selected by `inner_obj`:
 Like TRADES / DM-AT, the clean distribution is NOT detached in the outer robust term
 by default (`detach_clean_target=False`); the inner maximization always uses a fixed
 clean reference.
+
+The inner maximization runs in eval mode by default (`inner_train_mode=False`, as in
+TRADES), so discriminator dropout does not add noise to the attack. The outer losses
+use the caller's mode (train). `patchguard_loss` keeps PatchGuard's train-mode attack.
 """
 
 from typing import Optional, Tuple
@@ -31,7 +41,7 @@ import torch.nn.functional as F
 
 from configs.default_config import DEFAULT_CONFIG
 from attacks.attack_utils import project_linf as _project_linf
-from attacks.attack_suite import attack_objective, generate_pgd_adversarial, generate_apgd_adversarial
+from attacks.attack_suite import attack_objective, generate_pgd_adversarial, generate_apgd_adversarial, _ModeGuard
 
 
 class SmoothCrossEntropyLoss(nn.Module):
@@ -100,6 +110,66 @@ def topk_score(scores: torch.Tensor, k: int) -> torch.Tensor:
     return scores.float().topk(min(k, scores.size(1)), dim=1).values.mean(1)
 
 
+def detection_rank_loss(scores: torch.Tensor, y: Optional[torch.Tensor], top_k: int,
+                        margin: float = 1.0) -> Optional[torch.Tensor]:
+    """
+    Pairwise logistic AUROC surrogate on the detection score S = mean top-k patch logits:
+        mean over (normal i, anomalous j) of softplus(S_i - S_j + margin).
+    It works on raw logits, so a normal image pushed from S=-10 to S=-3 is penalized in
+    proportion to how close it gets to the anomalous scores, not by sigmoid(S) (which is ~0
+    on both sides). Needs both labels in the batch; returns None otherwise.
+    """
+    if y is None or scores is None:
+        return None
+    y = y.view(-1)
+    s = topk_score(scores, top_k)
+    s_n, s_a = s[y == 0], s[y == 1]
+    if s_n.numel() == 0 or s_a.numel() == 0:
+        return None
+    return F.softplus(s_n.view(-1, 1) - s_a.view(1, -1) + margin).mean()
+
+
+@torch.no_grad()
+def pair_auroc(scores: torch.Tensor, y: Optional[torch.Tensor], top_k: int) -> Optional[float]:
+    """Batch AUROC of the detection score (fraction of correctly ordered normal/anomalous pairs)."""
+    if y is None or scores is None:
+        return None
+    y = y.view(-1)
+    s = topk_score(scores, top_k)
+    s_n, s_a = s[y == 0], s[y == 1]
+    if s_n.numel() == 0 or s_a.numel() == 0:
+        return None
+    d = s_a.view(1, -1) - s_n.view(-1, 1)
+    return float(((d > 0).float() + 0.5 * (d == 0).float()).mean().item())
+
+
+def detection_terms(scores_clean, scores_adv, y, masks, top_k: int, rank_weight: float, rank_margin: float,
+                    adv_bce_weight: float, criterion_patch_bce) -> Tuple[torch.Tensor, dict]:
+    """
+    Weighted terms on the ATTACKED outputs, shared by trades_loss and ramp_loss:
+      rank_weight    * detection_rank_loss(s(x_adv))   (needs a joint normal + anomalous batch)
+      adv_bce_weight * wBCE(s(x_adv), m)               (PatchGuard-style adversarial BCE)
+    Also returns batch pair AUROCs (clean and under the training attack) as diagnostics.
+    """
+    total, met = 0.0, {}
+    if rank_weight:
+        rank = detection_rank_loss(scores_adv, y, top_k, rank_margin)
+        if rank is None:
+            raise ValueError("rank_weight > 0 needs normal and anomalous samples in the same batch "
+                             "(train_epoch builds a joint batch when rank_weight > 0)")
+        total = total + rank_weight * rank
+        met["rank_loss"] = float(rank.item())
+    if adv_bce_weight and scores_adv is not None and masks is not None:
+        adv_bce = criterion_patch_bce(scores_adv, masks)
+        total = total + adv_bce_weight * adv_bce
+        met["adv_bce"] = float(adv_bce.item())
+    for name, s in (("clean_pair_auroc", scores_clean), ("adv_pair_auroc", scores_adv)):
+        a = pair_auroc(s.detach() if s is not None else None, y, top_k)
+        if a is not None:
+            met[name] = a
+    return total, met
+
+
 def robust_terms(logits_ref, scores_ref, logits_adv, scores_adv, top_k: int):
     """Unweighted robust terms (scalars): image KL (batchmean), mean patch KL, top-k score KL."""
     terms = {}
@@ -155,6 +225,10 @@ def trades_loss(model: nn.Module,
                 lambda_score: float = DEFAULT_CONFIG["lambda_score"],
                 img_clean_weight: float = DEFAULT_CONFIG["img_clean_weight"],
                 detach_clean_target: bool = DEFAULT_CONFIG["detach_clean_target"],
+                inner_train_mode: bool = DEFAULT_CONFIG["inner_train_mode"],
+                rank_weight: float = DEFAULT_CONFIG["rank_weight"],
+                rank_margin: float = DEFAULT_CONFIG["rank_margin"],
+                adv_bce_weight: float = DEFAULT_CONFIG["adv_bce_weight"],
                 top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> Tuple[torch.Tensor, dict]:
     """Multi-task TRADES loss (see module docstring). Returns (loss, metrics)."""
     criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
@@ -164,7 +238,7 @@ def trades_loss(model: nn.Module,
         raise ValueError(f"Unknown inner_obj '{inner_obj}', valid are: {valid_objs}")
 
     was_training = model.training
-    model.train()
+    model.train(inner_train_mode)
     track_bn_stats(model, False)
     x_orig = x_natural.clone().detach()
     x_adv = torch.clamp(x_orig + torch.empty_like(x_orig).uniform_(-epsilon, epsilon), 0.0, 1.0).detach()
@@ -213,8 +287,7 @@ def trades_loss(model: nn.Module,
             x_adv = _project_linf(x_adv.detach() + step_size * torch.sign(grad.detach()), x_orig, epsilon).detach()
 
     track_bn_stats(model, True)
-    if not was_training:
-        model.eval()
+    model.train(was_training)
 
     # ─── Outer minimization ───
     supports_reg = hasattr(model, "get_attention_regularization_loss") and getattr(model, "supports_attention_reg", True)
@@ -246,7 +319,10 @@ def trades_loss(model: nn.Module,
     terms = robust_terms(lc_t, sc_t, logits_adv, scores_adv, top_k)
     loss_robust = weighted_robust(terms, lambda_img, lambda_patch, lambda_score)
 
-    loss_total = loss_clean + beta * loss_robust
+    det_loss, det_met = detection_terms(scores_clean, scores_adv, y, masks, top_k, rank_weight, rank_margin,
+                                        adv_bce_weight, criterion_patch_bce)
+
+    loss_total = loss_clean + beta * loss_robust + det_loss
     if reg_loss is not None:
         loss_total = loss_total + reg_alpha * reg_loss
 
@@ -261,10 +337,13 @@ def trades_loss(model: nn.Module,
         "robust_img": f(terms.get("img", 0.0)),
         "robust_patch": f(terms.get("patch", 0.0)),
         "robust_score": f(terms.get("score", 0.0)),
+        **det_met,
     }
-    # Collapse indicators: adversarial outputs no longer depend on the input
+    # Collapse indicators: adversarial outputs no longer depend on the input (anomalous samples
+    # when the batch mixes labels; the whole batch otherwise, as in the per-branch runs)
     if scores_adv is not None:
-        metrics["adv_maxlogit_std"] = f(scores_adv.detach().float().max(1).values.std())
+        sel = (y.view(-1) == 1) if (y is not None and int((y == 1).sum()) > 1) else slice(None)
+        metrics["adv_maxlogit_std"] = f(scores_adv.detach().float()[sel].max(1).values.std())
     if "img" in terms:
         metrics["img_kl_gap_to_uniform"] = abs(metrics["robust_img"] - _smoothed_label_kl_to_uniform(label_smoothing))
     return loss_total, metrics
@@ -377,6 +456,11 @@ def ramp_loss(model: nn.Module,
               lambda_patch: float = 1.0,
               lambda_score: float = 1.0,
               img_clean_weight: float = DEFAULT_CONFIG["img_clean_weight"],
+              detach_clean_target: bool = DEFAULT_CONFIG["detach_clean_target"],
+              inner_train_mode: bool = DEFAULT_CONFIG["inner_train_mode"],
+              rank_weight: float = DEFAULT_CONFIG["rank_weight"],
+              rank_margin: float = DEFAULT_CONFIG["rank_margin"],
+              adv_bce_weight: float = DEFAULT_CONFIG["adv_bce_weight"],
               top_k: int = DEFAULT_CONFIG["top_k_patch"]) -> Tuple[torch.Tensor, dict]:
     """
     Multi-Task RAMP Loss (Jiang & Singh, NeurIPS 2023) adapted for dense anomaly detection:
@@ -384,12 +468,14 @@ def ramp_loss(model: nn.Module,
         L = L_natural + beta * L_robust(x_best, x) + lambda_lp * L_LP(x_target, x_source) + alpha * R_attn
 
     1. Inner multi-norm generation: computes adversarial attacks under source_norm (e.g. Linf)
-       and target_norm (e.g. L1).
+       and target_norm (e.g. L1; sparse SLIDE steps + exact L1 projection). Eval mode unless
+       inner_train_mode (APGD always runs in eval mode).
     2. Worst-case selection (max strategy): selects x_best = argmax_{p} L_indiv(x_p) per sample.
     3. Natural loss: clean image CE + patch BCE.
     4. Robust loss: TRADES KL on worst-case x_best (image KL + Bernoulli patch KL).
     5. Logit pairing: aligns target norm logits with source norm predictions on source-correct samples.
     6. Attention regularization: caches attention maps on clean forward for ViT backbones (DINO).
+    7. Optional detection terms on x_best (see detection_terms): ranking loss and adversarial BCE.
     """
     criterion_ce = SmoothCrossEntropyLoss(smoothing=label_smoothing) if label_smoothing > 0 else nn.CrossEntropyLoss()
     criterion_patch_bce = PatchAnomalyLoss(pos_weight=pos_weight)
@@ -408,18 +494,18 @@ def ramp_loss(model: nn.Module,
         else:
             x_adv_s = generate_pgd_adversarial(
                 model, x_natural, y, masks, epsilon=epsilon_source, steps=step_train,
-                norm=source_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=True
+                norm=source_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=inner_train_mode
             )
             x_adv_t = generate_pgd_adversarial(
                 model, x_natural, y, masks, epsilon=epsilon_target, steps=step_train,
-                norm=target_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=True
+                norm=target_norm, mode=mode, objective=inner_obj, top_k=top_k, keep_mode=inner_train_mode
             )
     else:
         x_adv_s = x_natural.clone()
         x_adv_t = x_natural.clone()
 
-    # ─── Worst-Case Perturbation Selection (Max-Loss Strategy) ───
-    with torch.no_grad():
+    # ─── Worst-Case Perturbation Selection (Max-Loss Strategy, same mode as the attacks) ───
+    with torch.no_grad(), _ModeGuard(model, keep_mode=inner_train_mode):
         loss_s = attack_objective(model(x_adv_s), y, masks, objective=inner_obj, mode=mode, top_k=top_k)
         loss_t = attack_objective(model(x_adv_t), y, masks, objective=inner_obj, mode=mode, top_k=top_k)
         use_target = (loss_t >= loss_s).view(-1, 1, 1, 1)
@@ -446,7 +532,9 @@ def ramp_loss(model: nn.Module,
 
     # ─── Robust Loss (TRADES-style on Worst-Case Perturbation) ───
     logits_best, scores_best = _unpack_outputs(model(x_adv_best), mode)
-    terms_rob = robust_terms(logits_clean, scores_clean, logits_best, scores_best, top_k)
+    lc_t = logits_clean.detach() if (detach_clean_target and logits_clean is not None) else logits_clean
+    sc_t = scores_clean.detach() if (detach_clean_target and scores_clean is not None) else scores_clean
+    terms_rob = robust_terms(lc_t, sc_t, logits_best, scores_best, top_k)
     loss_robust = weighted_robust(terms_rob, lambda_img, lambda_patch, lambda_score)
 
     # ─── Multi-Task Logit Pairing Loss on Source-Correct Samples ───
@@ -480,8 +568,12 @@ def ramp_loss(model: nn.Module,
             lp_patch = bernoulli_kl_logits(ps_sel.detach(), pt_sel).mean()
             loss_lp = loss_lp + lambda_patch * lp_patch
 
+    # ─── Detection terms on the worst-case perturbation ───
+    det_loss, det_met = detection_terms(scores_clean, scores_best, y, masks, top_k, rank_weight, rank_margin,
+                                        adv_bce_weight, criterion_patch_bce)
+
     # ─── Total RAMP Objective ───
-    loss_total = loss_clean + beta * loss_robust
+    loss_total = loss_clean + beta * loss_robust + det_loss
     if isinstance(loss_lp, torch.Tensor) and lambda_lp > 0:
         loss_total = loss_total + lambda_lp * loss_lp
     if reg_loss is not None:
@@ -502,6 +594,8 @@ def ramp_loss(model: nn.Module,
         "lp_img": f(lp_img) if isinstance(lp_img, torch.Tensor) else float(lp_img),
         "lp_patch": f(lp_patch) if isinstance(lp_patch, torch.Tensor) else float(lp_patch),
         "n_source_correct": n_correct,
+        "target_norm_chosen_frac": float(use_target.float().mean().item()),
+        **det_met,
     }
     return loss_total, metrics
 

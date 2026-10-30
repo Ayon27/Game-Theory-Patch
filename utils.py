@@ -7,9 +7,13 @@ Eliminates duplicated patterns across CLI runners.
 import os
 import gc
 import sys
+import json
 import logging
-import torch
+from pathlib import Path
 from typing import List, Optional
+
+import numpy as np
+import torch
 
 from configs.default_config import VISA_CLASSES, MVTEC_CLASSES
 
@@ -67,3 +71,57 @@ def print_class_header(idx: int, total: int, class_name: str, width: int = 75):
     print("\n" + "#" * width)
     print(f"[{idx}/{total}]: {class_name.upper()}")
     print("#" * width)
+
+
+SUMMARY_KEYS = ("image_auroc", "pixel_auroc")
+
+
+def aggregate_eval_results(out_dir) -> Optional[dict]:
+    """
+    Class-mean summary over ALL per-class result files in results/<tag>/.
+    Per-class SLURM jobs share one directory, so the summary must not be built from the
+    classes of a single invocation (that overwrote summary.json with one class).
+    """
+    out_dir = Path(out_dir)
+    rows = {}
+    for f in sorted(out_dir.glob("*.json")):
+        if f.name == "summary.json":
+            continue
+        try:
+            r = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "clean" in r and "headline" in r:
+            rows[r.get("class", f.stem)] = r
+    if not rows:
+        return None
+
+    def _mean(vals):
+        vals = [v for v in vals if v is not None]
+        return round(float(np.mean(vals)), 2) if vals else None
+
+    summary = {
+        "n_classes": len(rows),
+        "classes": sorted(rows),
+        "clean": {k: _mean([r["clean"].get(k) for r in rows.values()]) for k in SUMMARY_KEYS},
+        "robust": {k: _mean([r["headline"].get(k) for r in rows.values()]) for k in SUMMARY_KEYS
+                   if any(k in r["headline"] for r in rows.values())},
+        "per_class": {c: {"clean": {k: r["clean"].get(k) for k in SUMMARY_KEYS},
+                          "robust": {k: r["headline"].get(k) for k in SUMMARY_KEYS if k in r["headline"]},
+                          "flags": len(r.get("flags", []))}
+                      for c, r in sorted(rows.items())},
+    }
+    configs = {json.dumps(r.get("eval_config"), sort_keys=True) for r in rows.values()}
+    if len(configs) == 1:
+        summary["eval_config"] = next(iter(rows.values())).get("eval_config")
+    else:
+        summary["warning"] = "per-class files were produced with different eval configs; means mix protocols"
+    return summary
+
+
+def write_eval_summary(out_dir) -> Optional[dict]:
+    """Recomputes and writes results/<tag>/summary.json from every per-class file present."""
+    summary = aggregate_eval_results(out_dir)
+    if summary is not None:
+        (Path(out_dir) / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary

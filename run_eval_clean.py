@@ -13,6 +13,7 @@ Usage:
 
 import os
 import sys
+import json
 import time
 import argparse
 import traceback
@@ -88,9 +89,14 @@ def run_evaluation(args):
             continue
 
         for ck in eval_checkpoints:
+            hf_path = config.get("dino_hf_path", DEFAULT_CONFIG["dino_hf_path"])
             if run_name:
                 run_dir = os.path.join(checkpoint_dir, "runs", run_name, f"{dataset_name}_{cls}")
                 ckpt_path = os.path.join(run_dir, f"{ck}.pth")
+                run_cfg_path = os.path.join(run_dir, "config.json")
+                if os.path.exists(run_cfg_path):  # rebuild the backbone the run was trained with
+                    with open(run_cfg_path) as fh:
+                        hf_path = json.load(fh).get("dino_hf_path", hf_path)
                 if not os.path.exists(os.path.join(run_dir, "DONE")):
                     logger.warning(f"  No DONE marker in {run_dir} (unfinished). Skipping.")
                     continue
@@ -116,7 +122,8 @@ def run_evaluation(args):
                     device=device, checkpoint_path=ckpt_path,
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
                     pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
-                    triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"])
+                    triage_mode=config.get("triage_mode", DEFAULT_CONFIG["triage_mode"]),
+                    dino_hf_path=hf_path,
                 )
 
                 t0 = time.time()

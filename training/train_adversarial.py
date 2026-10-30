@@ -99,7 +99,11 @@ def _trades_kwargs(cfg, beta, epsilon_train, step_train, adv_train):
                 reg_on_adv=cfg["reg_on_adv"], inner_obj=cfg["inner_obj"], lambda_img=cfg["lambda_img"],
                 lambda_patch=cfg["lambda_patch"], lambda_score=cfg["lambda_score"],
                 img_clean_weight=cfg["img_clean_weight"], detach_clean_target=cfg["detach_clean_target"],
-                top_k=cfg["top_k_patch"])
+                inner_train_mode=cfg["inner_train_mode"], top_k=cfg["top_k_patch"], **_detection_kwargs(cfg))
+
+
+def _detection_kwargs(cfg):
+    return dict(rank_weight=cfg["rank_weight"], rank_margin=cfg["rank_margin"], adv_bce_weight=cfg["adv_bce_weight"])
 
 
 def _ramp_kwargs(cfg, beta):
@@ -113,7 +117,8 @@ def _ramp_kwargs(cfg, beta):
                 label_smoothing=cfg["ls"], pos_weight=cfg["pos_weight"], mode=cfg["mode"],
                 use_reg=cfg["use_attention_reg"], reg_alpha=cfg["reg_alpha"], reg_type=cfg["reg_type"],
                 lambda_img=cfg["lambda_img"], lambda_patch=cfg["lambda_patch"], lambda_score=cfg["lambda_score"],
-                img_clean_weight=cfg["img_clean_weight"], top_k=cfg["top_k_patch"])
+                img_clean_weight=cfg["img_clean_weight"], detach_clean_target=cfg["detach_clean_target"],
+                inner_train_mode=cfg["inner_train_mode"], top_k=cfg["top_k_patch"], **_detection_kwargs(cfg))
 
 
 def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer, cfg, beta,
@@ -122,6 +127,7 @@ def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer
     model.train()
     use_scaler = scaler is not None and scaler.is_enabled()
     patch_size, mode = cfg["patch_size"], cfg["training_mode"]
+    joint = mode in ("trades", "ramp") and cfg["rank_weight"] > 0
     sums, n_seen, skipped = {}, 0, 0
     diag = None
 
@@ -139,12 +145,20 @@ def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer
         aug, aug_masks = anomaly_generator(clean.cpu(), fg)
         aug = aug.to(device)
         pm = _patch_labels(aug_masks, patch_size, cfg["patch_label_rule"]).to(device)
-        branches = [(clean, torch.zeros(bs, dtype=torch.long, device=device), torch.zeros(bs, n_patches, device=device)),
-                    (aug, torch.ones(bs, dtype=torch.long, device=device), pm)]
+        y_norm, y_anom = torch.zeros(bs, dtype=torch.long, device=device), torch.ones(bs, dtype=torch.long, device=device)
+        m_norm = torch.zeros(bs, n_patches, device=device)
 
         if diag is None and mode == "trades" and cfg["adv_train"]:
-            diag = inner_gradient_diagnostics(model, aug, branches[1][1], pm, cfg["epsilon_train"],
+            diag = inner_gradient_diagnostics(model, aug, y_anom, pm, cfg["epsilon_train"],
                                               cfg["mode"], cfg["top_k_patch"])
+
+        if joint:
+            # One batch of B normal + B pseudo-anomalous images: the per-sample attacks are unchanged,
+            # the mean losses equal the old 0.5/0.5 branch average, and the ranking loss sees all B*B pairs.
+            branches = [(torch.cat([clean, aug]), torch.cat([y_norm, y_anom]), torch.cat([m_norm, pm]))]
+        else:
+            branches = [(clean, y_norm, m_norm), (aug, y_anom, pm)]
+        w_branch = 1.0 / len(branches)
 
         optimizer.zero_grad(set_to_none=True)
         batch_metrics, ok = [], True
@@ -162,7 +176,7 @@ def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer
             if not math.isfinite(met["loss_total"]):
                 ok = False
                 break
-            _backward(0.5 * loss, scaler, use_scaler)
+            _backward(w_branch * loss, scaler, use_scaler)
             batch_metrics.append(met)
             del loss
         if not ok:
@@ -175,10 +189,11 @@ def train_epoch(model, ema, anomaly_generator, aux_pool, train_loader, optimizer
         if ema is not None:
             ema.update(model, step)
 
-        for tag, met in zip(("norm", "anom"), batch_metrics):
+        for tag, met in zip(("joint",) if joint else ("norm", "anom"), batch_metrics):
             for k, v in met.items():
-                sums[f"{k}"] = sums.get(k, 0.0) + 0.5 * v * bs
-                sums[f"{tag}/{k}"] = sums.get(f"{tag}/{k}", 0.0) + v * bs
+                sums[f"{k}"] = sums.get(k, 0.0) + w_branch * v * bs
+                if not joint:
+                    sums[f"{tag}/{k}"] = sums.get(f"{tag}/{k}", 0.0) + v * bs
         n_seen += bs
 
     out = {k: v / max(n_seen, 1) for k, v in sums.items()}
@@ -239,9 +254,14 @@ def run_adversarial_training(config: dict):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    raw_beta = cfg["ramp_beta"] if (cfg["training_mode"] == "ramp" and "beta" not in config) else cfg["beta"]
+    # RAMP has its own beta (--ramp_beta). The merged config always contains "beta", so the
+    # previous `"beta" not in config` test never selected ramp_beta.
+    raw_beta = cfg["ramp_beta"] if cfg["training_mode"] == "ramp" else cfg["beta"]
     if cfg["training_mode"] == "ramp":
         cfg["training_type"] = "ramp"
+    if cfg["class_adaptive_beta"]:
+        print("[WARNING] --class_adaptive_beta uses a per-class beta table tuned on TEST results; "
+              "results of this run are not a clean held-out evaluation.", flush=True)
     beta = get_class_beta(cfg["dataset"], cfg["class_name"], raw_beta, adaptive=cfg["class_adaptive_beta"])
     run_dir = _run_dir(cfg)
     os.makedirs(run_dir, exist_ok=True)
@@ -258,9 +278,16 @@ def run_adversarial_training(config: dict):
     print(f"run_dir={run_dir}")
     print(f"beta={beta} inner_obj={cfg['inner_obj']} lambdas(img,patch,score)=({cfg['lambda_img']},"
           f"{cfg['lambda_patch']},{cfg['lambda_score']}) reg={cfg['use_attention_reg']}:{cfg['reg_type']}*{cfg['reg_alpha']}"
-          f" detach_clean={cfg['detach_clean_target']} ema={cfg['ema']} gen={cfg['anomaly_gen']}")
+          f" detach_clean={cfg['detach_clean_target']} ema={cfg['ema']} gen={cfg['anomaly_gen']}"
+          f" inner_mode={'train' if cfg['inner_train_mode'] else 'eval'} adaptive_beta={cfg['class_adaptive_beta']}"
+          f" rank={cfg['rank_weight']}(m={cfg['rank_margin']}) adv_bce={cfg['adv_bce_weight']}")
+    inner = cfg["ramp_inner_obj"] if cfg["training_mode"] == "ramp" else cfg["inner_obj"]
+    if cfg["rank_weight"] > 0 and not any(t in inner for t in ("detection", "threat")):
+        print(f"[WARNING] rank_weight > 0 but the training attack ('{inner}') does not target the detection "
+              "score; the ranking loss will be trained against a weak adversary.", flush=True)
     print(f"epochs={cfg['epochs']} bs={cfg['train_batch_size']} lr={cfg['lr']} opt={cfg['optimizer']} "
-          f"eps={cfg['epsilon_train'] * 255:.1f}/255 steps={cfg['step_train']} pretrained={cfg['pretrained']}")
+          f"eps={cfg['epsilon_train'] * 255:.1f}/255 steps={cfg['step_train']} pretrained={cfg['pretrained']} seed={cfg['seed']}"
+          + (f" backbone={cfg['dino_hf_path']} freeze={cfg['dino_freeze']}" if cfg["model_name"] in ("dino", "patchguard") else ""))
     print("=" * 75, flush=True)
 
     train_loader, test_loader = get_dataloader(
@@ -272,7 +299,11 @@ def run_adversarial_training(config: dict):
                       num_classes=cfg["num_classes"], image_size=cfg["image_size"], device=device,
                       gradient_checkpointing=cfg["gradient_checkpointing"], pretrained=cfg["pretrained"],
                       pretrained_path=cfg["pretrained_path"], triage_mode=cfg["triage_mode"],
-                      wrn_normalize=cfg["wrn_normalize"], wrn_trainable_from=cfg["wrn_trainable_from"])
+                      wrn_normalize=cfg["wrn_normalize"], wrn_trainable_from=cfg["wrn_trainable_from"],
+                      dino_hf_path=cfg["dino_hf_path"], dino_freeze=cfg["dino_freeze"])
+    if cfg["use_attention_reg"] and not getattr(model, "supports_attention_reg", False) \
+            and cfg["model_name"] in ("dino", "patchguard"):
+        print("[WARNING] attention regularizer disabled: the backbone is frozen (dino_freeze=backbone).", flush=True)
 
     groups = get_parameter_groups(model, weight_decay=cfg["weight_decay"])
     if cfg["optimizer"].lower() == "sgd":
@@ -311,10 +342,13 @@ def run_adversarial_training(config: dict):
         with open(metrics_path, "a") as fh:
             fh.write(json.dumps(ep) + "\n")
         if epoch == 1 or epoch % 10 == 0 or epoch == cfg["epochs"]:
-            keys = ("loss_total", "head_ce", "patch_bce", "robust_img", "robust_patch", "robust_score", "lp_loss", "reg_loss")
+            keys = ("loss_total", "head_ce", "patch_bce", "robust_img", "robust_patch", "robust_score", "lp_loss",
+                    "reg_loss", "rank_loss", "adv_bce", "clean_pair_auroc", "adv_pair_auroc")
             msg = " ".join(f"{k}={ep[k]:.4f}" for k in keys if k in ep)
             collapse = ""
-            if ep.get("anom/adv_maxlogit_std", 1.0) < 0.05 or ep.get("anom/img_kl_gap_to_uniform", 1.0) < 0.02:
+            std = ep.get("anom/adv_maxlogit_std", ep.get("adv_maxlogit_std", 1.0))
+            gap = ep.get("anom/img_kl_gap_to_uniform", ep.get("img_kl_gap_to_uniform", 1.0))
+            if std < 0.05 or gap < 0.02:
                 collapse = "  [COLLAPSE? adversarial outputs input-independent]"
             print(f"Epoch [{epoch:03d}/{cfg['epochs']:03d}] {msg} lr={ep['lr']:.2e}{collapse}", flush=True)
         if epoch % cfg["save_checkpoint_interval"] == 0 or epoch == cfg["epochs"]:

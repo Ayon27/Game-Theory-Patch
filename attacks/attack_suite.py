@@ -25,7 +25,10 @@ import torch
 import torch.nn.functional as F
 
 from configs.default_config import DEFAULT_CONFIG
-from .attack_utils import project_linf, project_l2, project_l1
+from .attack_utils import project_linf, project_l2, project_l1, l1_sparse_direction
+
+# Fraction of coordinates updated per L1 step (SLIDE uses the 99th percentile of |grad|).
+L1_SPARSITY = 0.01
 
 
 # ─────────────────────────────── Objectives ───────────────────────────────
@@ -133,7 +136,8 @@ def _random_init(x_orig, eps, norm):
     if norm == "linf":
         return torch.clamp(x_orig + torch.empty_like(x_orig).uniform_(-eps, eps), 0.0, 1.0)
     d = torch.randn_like(x_orig)
-    d = d / (d.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-12)
+    p = 1 if norm == "l1" else 2
+    d = d / (d.flatten(1).norm(p=p, dim=1).view(-1, 1, 1, 1) + 1e-12)  # unit norm in the attack's own norm
     r = torch.rand(x_orig.size(0), 1, 1, 1, device=x_orig.device)
     return _project(x_orig + d * r * eps, x_orig, eps, norm)
 
@@ -145,9 +149,12 @@ def _loss_and_grad(model, x, labels, masks, mode, objective, top_k):
     return loss.detach(), grad.detach()
 
 
-def _step(x, grad, step, norm):
-    if norm == "linf" or norm == "l1":
+def _step(x, grad, step, norm, l1_sparsity=L1_SPARSITY):
+    """Ascent step of length `step` measured in the attack norm."""
+    if norm == "linf":
         return x + step * grad.sign()
+    if norm == "l1":
+        return x + step * l1_sparse_direction(grad, x, l1_sparsity)
     g = grad / (grad.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-12)
     return x + step * g
 
@@ -193,6 +200,8 @@ def generate_pgd_adversarial(model: torch.nn.Module,
     Strong protocol     : random_start=True, fixed step, restarts>1, track_best=True
                           (returns the per-sample best iterate over all steps and restarts).
     keep_mode=True keeps the model's current train/eval state (used to replicate training-time attacks).
+    norm='l1' takes sparse SLIDE steps (top L1_SPARSITY of |grad|) with an exact L1-ball projection;
+    step_size is then measured in L1 units (default 2.5 * eps / steps).
     """
     steps = max(int(steps), 1)
     step_size = step_size or (2.5 * epsilon / steps)
@@ -247,6 +256,8 @@ def generate_apgd_adversarial(model: torch.nn.Module,
     """
     Auto-PGD (Croce & Hein, 2020) with momentum, per-sample step-size halving at the
     checkpoint schedule, and per-sample best-iterate tracking across restarts.
+    norm='l1' reuses the sparse L1 step and exact L1 projection of PGD; it is not the
+    dedicated APGD-L1 of Croce & Hein (2021).
     """
     n_iter = max(int(n_iter), 2)
     x_orig = images.clone().detach()

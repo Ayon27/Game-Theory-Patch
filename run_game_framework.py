@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import json
 import sys
 import numpy as np
 from pathlib import Path
@@ -79,6 +80,8 @@ def main():
                 ckpt_path = os.path.join(run_dir, f"{args.which}.pth")
                 if not os.path.exists(os.path.join(run_dir, "DONE")) or not os.path.exists(ckpt_path):
                     raise FileNotFoundError(f"No finished checkpoint for '{name}' at {ckpt_path}")
+                run_cfg_path = os.path.join(run_dir, "config.json")
+                run_cfg = json.loads(Path(run_cfg_path).read_text()) if os.path.exists(run_cfg_path) else {}
                 exp = get_model(
                     model_name=name, mode=mode,
                     training_type=training_type,
@@ -86,7 +89,8 @@ def main():
                     image_size=image_size, device=device,
                     checkpoint_path=ckpt_path,
                     pretrained=config.get("pretrained", DEFAULT_CONFIG["pretrained"]),
-                    pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"])
+                    pretrained_path=config.get("pretrained_path", DEFAULT_CONFIG["pretrained_path"]),
+                    dino_hf_path=run_cfg.get("dino_hf_path", DEFAULT_CONFIG["dino_hf_path"]),
                 )
                 defense_experts[exp.model_name] = exp
 
