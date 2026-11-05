@@ -4,7 +4,7 @@ __pycache__/
 *$py.class
 *.so
 
-# Data and dataset downloads
+# Data and dataset downloads (kept locally, not committed)
 data/
 *.tar
 *.tar.gz
@@ -17,6 +17,7 @@ data/
 
 # Model checkpoints and weights
 checkpoints/
+checkpoints_eval/
 weights/
 *.pt
 *.pth
@@ -28,34 +29,26 @@ weights/
 
 # Logs and training outputs
 logs/
+loss_log.txt
 *.log
-*.tlog
-*.logt
 *.out
+*.err
 slurm-*.out
 slurm-*.err
+slurm_*_*.out
+slurm_*_*.err
 
-# Experiment results and matrices
-*payoff_matrix/
-results/*
+# Experiment results, saved samples, figures
+results/
+saved_samples/
+plots/
 outputs/
-runs/
-wandb/
-lightning_logs/
-
-# Generated figures and visual artifacts
 *.png
 *.jpg
 *.jpeg
 *.JPG
 *.JPEG
 *.pdf
-*.svg
-
-# Text dumps and reports (allow requirements.txt)
-*.txt
-*REPORT.md
-!requirements.txt
 
 # Virtual environments
 .env
@@ -63,17 +56,10 @@ lightning_logs/
 env/
 venv/
 ENV/
-env.bak/
-venv.bak/
 
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 *-checkpoint.ipynb
-
-# Testing and coverage caches (keep test code tracked)
-.pytest_cache/
-.coverage
-htmlcov/
 
 # Editor and OS-specific files
 .vscode/
@@ -83,7 +69,3 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
-
-# Misc
-*.tex
-tests/

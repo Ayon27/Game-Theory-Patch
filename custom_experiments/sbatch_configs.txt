@@ -1,0 +1,145 @@
+# ------------------------------------------------------------------------------
+# All jobs run from custom_experiments/. Choose the dataset with PP_DATASET
+# (visa | mvtec, default visa); PP_DATASET_DIR overrides the dataset root
+# (default: patchguard/data/VisA or patchguard/data/MVTec).
+# Replace REPO with the absolute path of this repository.
+# ------------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------------
+# Training A: TRADES adversarial model, one partition (2 classes) per job.
+# VisA has partitions 1-6, MVTec 1-8. Submit one job per partition, e.g.
+#   sbatch --export=ALL,PP_DATASET=visa,PART=1 train_adv.slurm
+# Save this block into a file, e.g., train_adv.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=trades_adv
+#SBATCH -o slurm_trades_adv_%j.out
+#SBATCH -e slurm_trades_adv_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+python -u training/train_adv_model.py --part ${PART} --step_train 50 --epsilon_train 8 --beta 6.0
+
+# ------------------------------------------------------------------------------
+# Training B: clean model (no adversarial training), one partition per job.
+#   sbatch --export=ALL,PP_DATASET=visa,PART=1 train_clean.slurm
+# Save this block into a file, e.g., train_clean.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=trades_clean
+#SBATCH -o slurm_trades_clean_%j.out
+#SBATCH -e slurm_trades_clean_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+python -u training/train_clean_model.py --part ${PART}
+
+# ------------------------------------------------------------------------------
+# Script 1: Run 2 attacks for adv_model
+# Save this block into a file, e.g., run_adv_1.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=adv_1
+#SBATCH -o slurm_adv_1_%j.out
+#SBATCH -e slurm_adv_1_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+# Run Python directly in unbuffered mode
+python -u attacks/adv_model/apgd_l1_attack.py
+python -u attacks/adv_model/apgd_l2_attack.py
+
+# ------------------------------------------------------------------------------
+# Script 2: Run remaining attacks for adv_model
+# Save this block into a file, e.g., run_adv_2.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=adv_2
+#SBATCH -o slurm_adv_2_%j.out
+#SBATCH -e slurm_adv_2_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+# Run Python directly in unbuffered mode
+python -u attacks/adv_model/apgd_linf_attack.py
+python -u attacks/adv_model/pgd_l0_attack.py
+python -u attacks/adv_model/pgd_linf_attack.py
+
+# ------------------------------------------------------------------------------
+# Script 3: Run 2 attacks for clean_model
+# Save this block into a file, e.g., run_clean_1.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=clean_1
+#SBATCH -o slurm_clean_1_%j.out
+#SBATCH -e slurm_clean_1_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+# Run Python directly in unbuffered mode
+python -u attacks/clean_model/apgd_l1_attack.py
+python -u attacks/clean_model/apgd_l2_attack.py
+
+# ------------------------------------------------------------------------------
+# Script 4: Run remaining attacks for clean_model
+# Save this block into a file, e.g., run_clean_2.slurm
+# ------------------------------------------------------------------------------
+#!/bin/bash
+#SBATCH -A pi_csc592_uri_edu 
+#SBATCH -c 8
+#SBATCH --mem=32G
+#SBATCH -p uri-gpu
+#SBATCH -G 1
+#SBATCH -t 96:00:00
+#SBATCH --job-name=clean_2
+#SBATCH -o slurm_clean_2_%j.out
+#SBATCH -e slurm_clean_2_%j.err
+
+cd REPO/custom_experiments
+module load conda/latest
+conda activate torch311
+
+# Run Python directly in unbuffered mode
+python -u attacks/clean_model/apgd_linf_attack.py
+python -u attacks/clean_model/pgd_l0_attack.py
+python -u attacks/clean_model/pgd_linf_attack.py
