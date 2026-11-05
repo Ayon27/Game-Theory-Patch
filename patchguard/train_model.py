@@ -69,7 +69,7 @@ def train_step(model, anomaly_generator, train_loader, optimizer, criterion, use
     return total_loss / total_sample, {k: v / total_sample for k, v in totals.items()}
 
 
-def train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, criterion, use_reg, epochs, device, ckpt_path, args, generator):
+def train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, criterion, use_reg, epochs, device, ckpt_path, args, generator, loss_log_path):
     model.train()
     
     epoch_iterator = tqdm(range(epochs), disable=not args.use_tqdm, desc="Epochs")
@@ -79,8 +79,8 @@ def train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, crite
 
         # Keys sort after "loss", so custom_experiments/core/config.py still parses "loss=" first.
         epoch_iterator.set_postfix(loss=total_loss, nat=stats["natural"], rob_kl=stats["kl"])
-        log_loss(epoch, total_loss)
-        log_components(epoch, args.class_name, stats)
+        log_loss(epoch, total_loss, loss_log_path)
+        log_components(epoch, args.class_name, stats, loss_log_path)
 
         if args.adv_train and epoch == 0 and stats["kl"] == 0.0:
             print("[WARNING] TRADES robust KL is exactly 0 after the first epoch: the inner attack is not moving.", flush=True)
@@ -94,6 +94,11 @@ def run_train(args):
 
     ckpt_path = os.path.join(args.checkpoint_dir, f"checkpoints_{args.dataset}_{args.class_name}_pgd{args.step_train}")
     os.makedirs(ckpt_path, exist_ok=True)
+
+    # Per-class loss log (dataset + class + steps in the name), truncated at the start of the run.
+    # Avoids the interleaving of the shared ./loss_log.txt when a job trains several classes.
+    loss_log_path = os.path.join(ckpt_path, f"loss_log_{args.dataset}_{args.class_name}.txt")
+    open(loss_log_path, "w").close()
 
 
     device = torch.device("cuda" if args.device != "cpu" and torch.cuda.is_available() else "cpu")
@@ -116,6 +121,8 @@ def run_train(args):
           f"eps={args.epsilon_train * 255:.1f}/255 steps={args.step_train} "
           f"alpha={2.5 * args.epsilon_train / max(args.step_train, 1) * 255:.3f}/255 reg={args.use_reg}", flush=True)
 
-    train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, criterion, args.use_reg, args.epochs, device, ckpt_path, args, generator)
+    print(f"Per-epoch loss components logged to {loss_log_path}", flush=True)
+
+    train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, criterion, args.use_reg, args.epochs, device, ckpt_path, args, generator, loss_log_path)
 
     save_model(model, args.checkpoint_dir+f"patchguard_{args.dataset}_{args.class_name}_pgd{args.step_train}_last_epoch.pth")
