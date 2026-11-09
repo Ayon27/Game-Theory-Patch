@@ -85,3 +85,8 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
+
+*.csv
+*.slurm
+*.sh
+patchguard/data
