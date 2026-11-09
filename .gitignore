@@ -87,3 +87,7 @@ Thumbs.db
 # Misc
 *.tex
 tests/
+*.csv
+*.slurm
+*.sh
+patchguard/data
