@@ -88,7 +88,8 @@ def save_model(model, filepath="./model.pth"):
 
 def load_model(model, filepath="./model.pth"):
     try:
-        model.load_state_dict(torch.load(filepath))
+        map_location = None if torch.cuda.is_available() else torch.device("cpu")
+        model.load_state_dict(torch.load(filepath, map_location=map_location))
         print(f"Model loaded from {filepath}")
     except FileNotFoundError:
         print(f"Error: File '{filepath}' not found.")

@@ -11,26 +11,66 @@ PATCHGUARD_DIR = os.path.join(WORKSPACE_DIR, "patchguard")
 CUSTOM_EXP_DIR = os.path.join(WORKSPACE_DIR, "custom_experiments")
 
 # Dataset selection: PP_DATASET=visa (default) or PP_DATASET=mvtec.
-# PP_DATASET_DIR overrides the dataset root (default: patchguard/data/VisA or patchguard/data/MVTec,
-# the layout written by patchguard/download_data.py when run from patchguard/).
+# PP_DATASET_DIR overrides the dataset root (default: data/VisA or data/MVTec at repository root).
 DATASET = os.environ.get("PP_DATASET", "visa").lower()
 _DATASET_FOLDERS = {"visa": "VisA", "mvtec": "MVTec"}
 if DATASET not in _DATASET_FOLDERS:
     raise ValueError(f"PP_DATASET must be one of {list(_DATASET_FOLDERS)}, got '{DATASET}'")
-DATASET_DIR = os.environ.get("PP_DATASET_DIR", os.path.join(PATCHGUARD_DIR, "data", _DATASET_FOLDERS[DATASET]))
+
+_default_workspace_data = os.path.join(WORKSPACE_DIR, "data", _DATASET_FOLDERS[DATASET])
+_default_patchguard_data = os.path.join(PATCHGUARD_DIR, "data", _DATASET_FOLDERS[DATASET])
+if os.path.exists(_default_workspace_data):
+    _default_dataset_dir = _default_workspace_data
+elif os.path.exists(_default_patchguard_data):
+    _default_dataset_dir = _default_patchguard_data
+else:
+    _default_dataset_dir = _default_workspace_data
+
+DATASET_DIR = os.environ.get("PP_DATASET_DIR", _default_dataset_dir)
 
 # Logs are kept per dataset so VisA and MVTec runs do not overwrite each other.
 LOGS_DIR = os.path.join(CUSTOM_EXP_DIR, "logs", DATASET)
-# Checkpoint file names already contain the dataset (patchguard_<dataset>_<class>.pth).
-CLEAN_CKPT_DIR = os.path.join(CUSTOM_EXP_DIR, "checkpoints/clean_model")
-ADV_MODEL_CKPT_DIR = os.path.join(CUSTOM_EXP_DIR, "checkpoints/adversarial_model")
+# Checkpoint root and structured hierarchy:
+#   checkpoints/adversarial/trades
+#   checkpoints/adversarial/ramp
+#   checkpoints/clean/trades
+#   checkpoints/clean/ramp
+CKPT_DIR = os.path.join(CUSTOM_EXP_DIR, "checkpoints")
+
+def get_ckpt_dir(mode="adversarial", method="trades"):
+    """
+    Get structured checkpoint directory:
+      mode: 'adversarial' (or 'adv') vs 'clean'
+      method: 'trades' vs 'ramp'
+    """
+    m_mode = "adversarial" if "adv" in mode.lower() else "clean"
+    m_meth = "ramp" if "ramp" in method.lower() else "trades"
+    path = os.path.join(CKPT_DIR, m_mode, m_meth)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+ADV_TRADES_CKPT_DIR = os.path.join(CKPT_DIR, "adversarial", "trades")
+ADV_RAMP_CKPT_DIR   = os.path.join(CKPT_DIR, "adversarial", "ramp")
+CLEAN_TRADES_CKPT_DIR = os.path.join(CKPT_DIR, "clean", "trades")
+CLEAN_RAMP_CKPT_DIR   = os.path.join(CKPT_DIR, "clean", "ramp")
+
+# Backward-compatibility aliases:
+ADV_MODEL_CKPT_DIR  = ADV_TRADES_CKPT_DIR
+RAMP_MODEL_CKPT_DIR = ADV_RAMP_CKPT_DIR
+CLEAN_CKPT_DIR      = CLEAN_TRADES_CKPT_DIR
 
 # Centralized settings
-BATCH_SIZE = 128
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 64))
 EPOCHS = 300
 
 # TRADES robust-term weight used by the adversarial training driver
 TRADES_BETA = 6.0
+
+# RAMP hyperparameters
+RAMP_EPS_L1 = float(os.environ.get("RAMP_EPS_L1", 75.0))
+RAMP_LAMBDA_LP = float(os.environ.get("RAMP_LAMBDA_LP", 1.5))
+RAMP_GP_ALPHA = float(os.environ.get("RAMP_GP_ALPHA", 0.5))
+RAMP_STEP_TRAIN = int(os.environ.get("RAMP_STEP_TRAIN", 10))
 
 # Dataset classes
 VISA_CLASSES = [
@@ -46,10 +86,21 @@ MVTEC_CLASSES = [
     "hazelnut", "leather", "metal_nut", "pill", "screw",
     "tile", "toothbrush", "transistor", "wood", "zipper"
 ]
-CLASSES = VISA_CLASSES if DATASET == "visa" else MVTEC_CLASSES
+_ALL_CLASSES = VISA_CLASSES if DATASET == "visa" else MVTEC_CLASSES
+
+# PP_CLASSES restricts every attack/eval script to a subset (space- or comma-separated),
+# so one SLURM job can run the whole pipeline for a single class. Empty = all classes.
+_requested = os.environ.get("PP_CLASSES", "").replace(",", " ").split()
+if _requested:
+    unknown = [c for c in _requested if c not in _ALL_CLASSES]
+    if unknown:
+        raise ValueError(f"PP_CLASSES has unknown {DATASET} classes: {unknown}. Valid: {_ALL_CLASSES}")
+    CLASSES = [c for c in _ALL_CLASSES if c in _requested]  # keep canonical order
+else:
+    CLASSES = _ALL_CLASSES
 
 # Partitions of 2 classes each (VisA: the same 6 partitions as Project_Patch; MVTec: 8, the last has 1)
-CLASS_PARTITIONS = {i // 2 + 1: CLASSES[i:i + 2] for i in range(0, len(CLASSES), 2)}
+CLASS_PARTITIONS = {i // 2 + 1: _ALL_CLASSES[i:i + 2] for i in range(0, len(_ALL_CLASSES), 2)}
 
 def log(message, log_file):
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -61,7 +112,10 @@ def log(message, log_file):
 
 def run_command(cmd, log_file, cwd=PATCHGUARD_DIR):
     log(f"Running command: {cmd}", log_file)
-    full_cmd = f"module load conda/latest && conda activate torch311 && {cmd}"
+    python_bin = sys.executable
+    if cmd.startswith("python "):
+        cmd = f"{python_bin} " + cmd[7:]
+    full_cmd = f"(module load conda/latest 2>/dev/null && conda activate torch311 2>/dev/null || true) && {cmd}"
     
     process = subprocess.Popen(
         full_cmd, 
@@ -92,7 +146,7 @@ def run_command(cmd, log_file, cwd=PATCHGUARD_DIR):
                     continue
                 
                 # Check for Epochs progress
-                epoch_match = re.search(r"Epochs:\s*\d+%\s*\|.*\|\s*(\d+)/(\d+)", sub_line)
+                epoch_match = re.search(r"(?:RAMP\s+)?Epochs:\s*\d+%\s*\|.*\|\s*(\d+)/(\d+)", sub_line)
                 if epoch_match:
                     current_epoch = int(epoch_match.group(1))
                     total_epochs = int(epoch_match.group(2))
@@ -110,7 +164,7 @@ def run_command(cmd, log_file, cwd=PATCHGUARD_DIR):
                 # Log other crucial lifecycle milestones
                 elif ("Dataloaders for dataset" in sub_line or "Model saved to" in sub_line
                       or "Model loaded from" in sub_line or "TRADES training" in sub_line
-                      or "[WARNING]" in sub_line):
+                      or "RAMP training" in sub_line or "[WARNING]" in sub_line):
                     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     with open(log_file, "a") as f:
                         f.write(f"[{timestamp}] {sub_line}\n")
@@ -122,6 +176,10 @@ def run_command(cmd, log_file, cwd=PATCHGUARD_DIR):
     
     if return_code != 0:
         log(f"Command failed with exit code {return_code}", log_file)
+        err_lines = [l for l in stdout_lines if any(k in l for k in ("Error", "Exception", "Traceback", "No such file"))]
+        if err_lines and log_file:
+            with open(log_file, "a") as f:
+                f.write("--- Error Diagnostics ---\n" + "".join(err_lines[-10:]) + "-------------------------\n")
         return False, stdout_content, ""
             
     return True, stdout_content, ""

@@ -51,9 +51,6 @@ def parse_args():
     parser.add_argument("--step_train", type=int, default=10)
     parser.add_argument("--step_test", type=int, default=10)
     parser.add_argument("--step_visualization", type=int, default=10)
-    # TRADES config (replaces PatchGuard's adversarial BCE during training)
-    parser.add_argument("--beta", type=float, default=6.0,
-                        help="TRADES weight of the per-patch KL robust term (TRADES CIFAR-10 default: 6.0).")
     # regularizer config
     parser.add_argument("--no_reg", action="store_false", dest='use_reg', default=True)
     parser.add_argument("--reg_type", type=str, default="KL_divergence", choices=["KL_divergence"])
@@ -66,10 +63,8 @@ def parse_args():
 
     args = parser.parse_args()
 
-    if args.beta < 0:
-        parser.error("--beta must be >= 0")
     if args.mode == "train" and args.adv_train and args.step_train < 1:
-        parser.error("--step_train must be >= 1 for adversarial (TRADES) training; use --no_adv_train for clean training")
+        parser.error("--step_train must be >= 1 for adversarial training; use --no_adv_train for clean training")
     return args
 
 def main(args):

@@ -74,10 +74,11 @@ def test_custom_attack(model, test_loader, device, args):
                         n_restarts=args.n_restarts, device=device
                     )
                 elif args.attack_type == "APGD_L2":
+                    n_restarts_l2 = args.n_restarts_l2 if args.n_restarts_l2 is not None else args.n_restarts
                     adv_images = apgd_l2_attack_patchguard(
                         model=model, images=images, masks=patch_masks, 
                         epsilon=args.epsilon_l2, n_iter=args.n_iter_l2, 
-                        n_restarts=args.n_restarts, device=device
+                        n_restarts=n_restarts_l2, device=device
                     )
                 elif args.attack_type == "APGD_Linf":
                     adv_images = apgd_linf_attack_patchguard(
@@ -165,6 +166,7 @@ def main():
     
     parser.add_argument("--epsilon_l2", type=float, default=3.0)
     parser.add_argument("--n_iter_l2", type=int, default=200)
+    parser.add_argument("--n_restarts_l2", type=int, default=None)
     
     parser.add_argument("--epsilon_linf", type=float, default=8.0)
     parser.add_argument("--n_iter_linf", type=int, default=200)

@@ -25,7 +25,7 @@ format, so they load in Project_Patch and vice versa.
 
 ```bash
 export PP_DATASET=visa            # or mvtec
-# export PP_DATASET_DIR=/path/to/VisA   # default: patchguard/data/VisA (or MVTec)
+# export PP_DATASET_DIR=/path/to/VisA   # default: data/VisA (or MVTec)
 
 python -u training/train_adv_model.py --part 1      # TRADES model, classes of partition 1
 python -u training/train_clean_model.py --part 1    # clean model

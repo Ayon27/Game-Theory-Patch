@@ -1,30 +1,184 @@
 import os
 import sys
 import argparse
+import copy
 import torch
+import torch.optim as optim
+from tqdm import tqdm
 
 # Add core to path
-sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'core'))
+_core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'core')
+if _core_dir not in sys.path:
+    sys.path.append(_core_dir)
+
+_workspace = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_patchguard_dir = os.path.join(_workspace, 'patchguard')
+if _patchguard_dir not in sys.path:
+    sys.path.append(_patchguard_dir)
+
 import seed
-from config import (CLASSES, CLASS_PARTITIONS, DATASET, ADV_MODEL_CKPT_DIR, DATASET_DIR, LOGS_DIR,
-                    CUSTOM_EXP_DIR, BATCH_SIZE, EPOCHS, TRADES_BETA, log, run_command)
+from config import (CLASSES, CLASS_PARTITIONS, DATASET, DATASET_DIR, LOGS_DIR,
+                    BATCH_SIZE, EPOCHS, TRADES_BETA, RAMP_EPS_L1, RAMP_LAMBDA_LP,
+                    RAMP_GP_ALPHA, RAMP_STEP_TRAIN, get_ckpt_dir, log)
+
+from patchguard import PatchGuard
+from utils import get_dataloader, save_model, log_loss
+from loss import Loss
+from pseudo_anomaly import AnomalyGenerator
+
+from trainer import (PatchGuardModelArgs, set_seed, train_step_trades, train_step_ramp)
+from defenses.ramp import gp_model_fusion
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Adversarial (TRADES) PatchGuard Models in Partitions")
-    parser.add_argument("--part", type=int, choices=sorted(CLASS_PARTITIONS), help=f"Partition index (1-{len(CLASS_PARTITIONS)}), each handles 2 classes.")
+    parser = argparse.ArgumentParser(description="Unified Adversarial Model Training (TRADES & RAMP)")
+    parser.add_argument("--method", type=str, default="trades", choices=["trades", "ramp"],
+                        help="Adversarial defense method to train: 'trades' or 'ramp' (default: 'trades').")
+    parser.add_argument("--part", type=int, choices=sorted(CLASS_PARTITIONS),
+                        help=f"Partition index (1-{len(CLASS_PARTITIONS)}), each handles 2 classes.")
     parser.add_argument("--classes", type=str, nargs="+", help="Specific class names to train.")
-    parser.add_argument("--step_train", type=int, default=50, help="Attack steps for adversarial training (default: 50).")
-    parser.add_argument("--epsilon_train", type=float, default=8, help="Epsilon value for adversarial training (default: 8).")
-    parser.add_argument("--beta", type=float, default=TRADES_BETA, help=f"TRADES robust-term weight (default: {TRADES_BETA}).")
     parser.add_argument("--epochs", type=int, default=EPOCHS, help="Number of training epochs.")
     parser.add_argument("--batch_size", type=int, default=BATCH_SIZE, help="Training batch size.")
+    parser.add_argument("--lr", type=float, default=0.0008, help="Initial learning rate.")
+    parser.add_argument("--lr_decay_factor", type=float, default=0.0125, help="Cosine annealing minimum LR factor.")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed.")
+    parser.add_argument("--no_tqdm", action="store_false", dest="use_tqdm", default=True)
+
+    # Attack & Method Hyperparameters
+    parser.add_argument("--step_train", type=int, default=None,
+                        help="Attack steps for training (default: 50 for trades, 10 for ramp).")
+    parser.add_argument("--epsilon_train", type=float, default=8.0,
+                        help="Linf perturbation budget in 0-255 scale (default: 8.0).")
+    parser.add_argument("--beta", type=float, default=TRADES_BETA,
+                        help=f"TRADES robust-term weight (default: {TRADES_BETA}).")
+    parser.add_argument("--ramp_eps_l1", type=float, default=RAMP_EPS_L1,
+                        help=f"RAMP L1 perturbation budget (default: {RAMP_EPS_L1}).")
+    parser.add_argument("--ramp_lambda_lp", type=float, default=RAMP_LAMBDA_LP,
+                        help=f"RAMP logit pairing weight (default: {RAMP_LAMBDA_LP}).")
+    parser.add_argument("--ramp_gp_alpha", type=float, default=RAMP_GP_ALPHA,
+                        help=f"RAMP Geometric Parameter (GP) fusion alpha (default: {RAMP_GP_ALPHA}).")
     parser.add_argument("--log_file", type=str, default=None, help="Custom log file path.")
     return parser.parse_args()
 
+
+def log_components(epoch, class_name, stats, filepath):
+    with open(filepath, "a") as f:
+        parts = " ".join(f"{k}={v:.6f}" for k, v in stats.items())
+        f.write(f"Epoch {epoch} [{class_name}] components : {parts}\n")
+
+
+def train_single_class_trades(cls, args, target_dir, log_file, device):
+    ckpt_subdir = os.path.join(target_dir, f"checkpoints_{DATASET}_{cls}_pgd{args.step_train}")
+    os.makedirs(ckpt_subdir, exist_ok=True)
+    loss_log_path = os.path.join(ckpt_subdir, f"loss_log_{DATASET}_{cls}.txt")
+    open(loss_log_path, "w").close()
+
+    model_args = PatchGuardModelArgs()
+    model = PatchGuard(model_args, device).to(device)
+
+    train_loader, _ = get_dataloader(
+        model_args.image_size, DATASET_DIR, DATASET, cls,
+        args.batch_size, args.batch_size, 2, args.seed
+    )
+
+    optimizer = optim.AdamW(model.parameters(), lr=args.lr)
+    lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * args.lr_decay_factor)
+    criterion = Loss("KL_divergence", device, model.num_patches)
+    anomaly_generator = AnomalyGenerator(DATASET, cls, args.seed)
+
+    generator = torch.Generator(device=device)
+    generator.manual_seed(args.seed)
+
+    log(f"TRADES training | eps={args.epsilon_train * 255:.1f}/255 steps={args.step_train} beta={args.beta}", log_file)
+
+    it = tqdm(range(args.epochs), disable=not args.use_tqdm, desc=f"TRADES [{cls}]")
+    for epoch in it:
+        total_loss, stats = train_step_trades(
+            model, anomaly_generator, train_loader, optimizer, criterion,
+            use_reg=True, device=device, beta=args.beta, step_train=args.step_train,
+            eps_train=args.epsilon_train, generator=generator, use_tqdm=args.use_tqdm
+        )
+        lr_scheduler.step()
+        it.set_postfix(loss=total_loss, nat=stats["natural"], rob_kl=stats["kl"])
+        log_loss(epoch, total_loss, loss_log_path)
+        log_components(epoch, cls, stats, loss_log_path)
+
+        if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
+            log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f} (Nat: {stats['natural']:.4f}, KL: {stats['kl']:.4f})", log_file)
+
+        if (epoch % 20 == 0) and (epoch > int(args.epochs / 2)):
+            save_model(model, os.path.join(ckpt_subdir, f"patchguard_epoch_{epoch}.pth"))
+
+    final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
+    save_model(model, final_path)
+    log(f"Model saved to: {final_path}", log_file)
+
+
+def train_single_class_ramp(cls, args, target_dir, log_file, device):
+    ckpt_subdir = os.path.join(target_dir, f"checkpoints_{DATASET}_{cls}_ramp{args.step_train}")
+    os.makedirs(ckpt_subdir, exist_ok=True)
+    loss_log_path = os.path.join(ckpt_subdir, f"loss_log_{DATASET}_{cls}.txt")
+    open(loss_log_path, "w").close()
+
+    model_args = PatchGuardModelArgs()
+    model_adv = PatchGuard(model_args, device).to(device)
+    model_nat = PatchGuard(model_args, device).to(device)
+    model_nat.load_state_dict(copy.deepcopy(model_adv.state_dict()))
+
+    train_loader, _ = get_dataloader(
+        model_args.image_size, DATASET_DIR, DATASET, cls,
+        args.batch_size, args.batch_size, 2, args.seed
+    )
+
+    optimizer_adv = optim.AdamW(model_adv.parameters(), lr=args.lr)
+    lr_sched_adv = optim.lr_scheduler.CosineAnnealingLR(optimizer_adv, T_max=args.epochs, eta_min=args.lr * args.lr_decay_factor)
+
+    optimizer_nat = optim.AdamW(model_nat.parameters(), lr=args.lr)
+    lr_sched_nat = optim.lr_scheduler.CosineAnnealingLR(optimizer_nat, T_max=args.epochs, eta_min=args.lr * args.lr_decay_factor)
+
+    criterion = Loss("KL_divergence", device, model_adv.num_patches)
+    anomaly_generator = AnomalyGenerator(DATASET, cls, args.seed)
+
+    log(f"RAMP training | eps_inf={args.epsilon_train * 255:.1f}/255 eps_l1={args.ramp_eps_l1} "
+        f"steps={args.step_train} lambda_lp={args.ramp_lambda_lp} gp_alpha={args.ramp_gp_alpha}", log_file)
+
+    it = tqdm(range(args.epochs), disable=not args.use_tqdm, desc=f"RAMP [{cls}]")
+    for epoch in it:
+        total_loss, stats = train_step_ramp(
+            model_adv, model_nat, anomaly_generator, train_loader,
+            optimizer_adv, optimizer_nat, criterion, use_reg=True, device=device,
+            step_train=args.step_train, eps_inf=args.epsilon_train,
+            eps_l1=args.ramp_eps_l1, lambda_lp=args.ramp_lambda_lp, use_tqdm=args.use_tqdm
+        )
+        lr_sched_adv.step()
+        lr_sched_nat.step()
+
+        gp_model_fusion(model_nat, model_adv, alpha=args.ramp_gp_alpha)
+
+        it.set_postfix(loss=total_loss, max=stats["loss_max"], kl=stats["loss_kl"], l1=f"{stats['pct_l1']:.1f}%")
+        log_loss(epoch, total_loss, loss_log_path)
+        log_components(epoch, cls, stats, loss_log_path)
+
+        if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
+            log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f} (Max: {stats['loss_max']:.4f}, KL: {stats['loss_kl']:.4f}, L1: {stats['pct_l1']:.1f}%)", log_file)
+
+        if (epoch % 20 == 0) and (epoch > int(args.epochs / 2)):
+            save_model(model_adv, os.path.join(ckpt_subdir, f"patchguard_epoch_{epoch}.pth"))
+
+    final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
+    save_model(model_adv, final_path)
+    log(f"Model saved to: {final_path}", log_file)
+
+
 def main():
     args = parse_args()
+    set_seed(args.seed)
 
-    # Determine classes to train
+    if args.step_train is None:
+        args.step_train = 50 if args.method == "trades" else RAMP_STEP_TRAIN
+
+    args.epsilon_train /= 255.0
+
     if args.classes:
         unknown = [c for c in args.classes if c not in CLASSES]
         if unknown:
@@ -38,59 +192,48 @@ def main():
         target_classes = CLASSES
         part_str = "all"
 
-    # Determine log file
+    target_dir = get_ckpt_dir("adversarial", args.method)
     if args.log_file:
         log_file = args.log_file
     else:
-        log_file = os.path.join(LOGS_DIR, f"train_adv_model_{part_str}.log")
+        log_file = os.path.join(LOGS_DIR, f"train_adv_{args.method}_{part_str}.log")
 
     os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
-    os.makedirs(ADV_MODEL_CKPT_DIR, exist_ok=True)
-
-    # Clear log file each time
     with open(log_file, "w") as f:
         f.write("")
 
     log("=" * 60, log_file)
-    log(f"STARTING ADVERSARIAL (TRADES) MODEL TRAINING ({DATASET.upper()} {part_str.upper()})", log_file)
+    log(f"STARTING ADVERSARIAL MODEL TRAINING ({DATASET.upper()} {args.method.upper()} {part_str.upper()})", log_file)
     log(f"Classes to train: {target_classes}", log_file)
-    log(f"Batch Size: {args.batch_size}, Epochs: {args.epochs}, Step: {args.step_train}, Eps: {args.epsilon_train}/255, Beta: {args.beta}", log_file)
+    log(f"Target Checkpoint Dir: {target_dir}", log_file)
     log("=" * 60, log_file)
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    failed_classes = []
+
     for cls in target_classes:
-        log(f"\nTraining Class: {cls}", log_file)
+        log(f"\nTraining Class: {cls} with {args.method.upper()}", log_file)
+        try:
+            if args.method == "trades":
+                train_single_class_trades(cls, args, target_dir, log_file, device)
+            else:
+                train_single_class_ramp(cls, args, target_dir, log_file, device)
+        except Exception as e:
+            log(f"Training FAILED for class: {cls}. Error: {e}", log_file)
+            import traceback
+            log(traceback.format_exc(), log_file)
+            failed_classes.append(cls)
 
-        train_cmd = (
-            f"python main.py --mode train --class_name {cls} --dataset {DATASET} "
-            f"--dataset_dir {DATASET_DIR} --checkpoint_dir {ADV_MODEL_CKPT_DIR}/ "
-            f"--epochs {args.epochs} --train_batch_size {args.batch_size} "
-            f"--step_train {args.step_train} --epsilon_train {args.epsilon_train} --beta {args.beta}"
-        )
-
-        success, stdout, stderr = run_command(train_cmd, log_file)
-
-        if not success:
-            log(f"Training FAILED for class: {cls}", log_file)
-            continue
-
-        # Dynamic check for raw checkpoint matching step_train
-        raw_model_path = os.path.join(ADV_MODEL_CKPT_DIR, f"patchguard_{DATASET}_{cls}_pgd{args.step_train}_last_epoch.pth")
-
-        final_model_path = os.path.join(ADV_MODEL_CKPT_DIR, f"patchguard_{DATASET}_{cls}.pth")
-
-        if os.path.exists(raw_model_path):
-            os.replace(raw_model_path, final_model_path)
-            log(f"Training succeeded. Model weights saved to: {final_model_path}", log_file)
-        else:
-            log(f"Warning: Expected model weight file {raw_model_path} not found!", log_file)
-
-        # Clear CUDA cache
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     log("\n" + "=" * 60, log_file)
-    log("ADVERSARIAL MODEL TRAINING COMPLETED", log_file)
+    log(f"ADVERSARIAL TRAINING ({args.method.upper()}) COMPLETED", log_file)
     log("=" * 60, log_file)
+
+    if failed_classes:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

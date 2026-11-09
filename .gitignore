@@ -69,3 +69,9 @@ ENV/
 *~
 .DS_Store
 Thumbs.db
+scripts/
+*.csv*
+*.txt
+patchguard/data/
+patchguard/data
+
