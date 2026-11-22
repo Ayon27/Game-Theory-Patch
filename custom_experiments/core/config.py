@@ -32,9 +32,24 @@ DATASET_DIR = os.environ.get("PP_DATASET_DIR", _default_dataset_dir)
 
 # Logs are kept per dataset so VisA and MVTec runs do not overwrite each other.
 LOGS_DIR = os.path.join(CUSTOM_EXP_DIR, "logs", DATASET)
+# Centralized settings
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 64))
+EPOCHS = 300
+
+# TRADES hyperparameters
+TRADES_BETA = 6.0
+TRADES_EPS_LINF = float(os.environ.get("EPS_LINF", 8.0))
+TRADES_EPS_L2 = float(os.environ.get("EPS_L2", 2.0))
+
+# RAMP hyperparameters
+RAMP_EPS_L1 = float(os.environ.get("RAMP_EPS_L1", 75.0))
+RAMP_LAMBDA_LP = float(os.environ.get("RAMP_LAMBDA_LP", 1.5))
+RAMP_GP_ALPHA = float(os.environ.get("RAMP_GP_ALPHA", 0.5))
+RAMP_STEP_TRAIN = int(os.environ.get("RAMP_STEP_TRAIN", 10))
+
 # Checkpoint root and structured hierarchy:
 #   checkpoints/adversarial/trades       (Linf)
-#   checkpoints/adversarial/trades_l2    (L2)
+#   checkpoints/adversarial/trades_l2_eps<eps>    (L2)
 #   checkpoints/adversarial/ramp
 #   checkpoints/clean/trades
 #   checkpoints/clean/ramp
@@ -45,19 +60,15 @@ def get_ckpt_dir(mode="adversarial", method="trades", eps=None):
     Get structured checkpoint directory:
       mode: 'adversarial' (or 'adv') vs 'clean'
       method: 'trades', 'trades_l2', 'trades_linf', 'ramp', or custom tag
-      eps: optional float perturbation budget (e.g. 1.5, 3.0) to disambiguate multiple runs
+      eps: float perturbation budget (e.g. 1.5, 2.0, 3.0) to dynamically set directory name
     """
     m_mode = "adversarial" if "adv" in mode.lower() else "clean"
     meth_lower = method.lower()
     if "ramp" in meth_lower:
         m_meth = "ramp"
     elif "l2" in meth_lower:
-        if "eps" in meth_lower:
-            m_meth = meth_lower
-        elif eps is not None and abs(float(eps) - 1.5) > 1e-4:
-            m_meth = f"trades_l2_eps{float(eps):.1f}"
-        else:
-            m_meth = "trades_l2"
+        target_eps = float(eps) if eps is not None else TRADES_EPS_L2
+        m_meth = f"trades_l2_eps{target_eps:.1f}"
     elif "clean" in meth_lower:
         m_meth = "trades"
     else:
@@ -69,31 +80,16 @@ def get_ckpt_dir(mode="adversarial", method="trades", eps=None):
     os.makedirs(path, exist_ok=True)
     return path
 
-ADV_TRADES_CKPT_DIR    = os.path.join(CKPT_DIR, "adversarial", "trades")
-ADV_TRADES_L2_CKPT_DIR = os.path.join(CKPT_DIR, "adversarial", "trades_l2")
-ADV_RAMP_CKPT_DIR      = os.path.join(CKPT_DIR, "adversarial", "ramp")
-CLEAN_TRADES_CKPT_DIR  = os.path.join(CKPT_DIR, "clean", "trades")
-CLEAN_RAMP_CKPT_DIR    = os.path.join(CKPT_DIR, "clean", "ramp")
+ADV_TRADES_CKPT_DIR        = os.path.join(CKPT_DIR, "adversarial", "trades")
+ADV_TRADES_L2_CKPT_DIR     = os.path.join(CKPT_DIR, "adversarial", f"trades_l2_eps{TRADES_EPS_L2:.1f}")
+ADV_RAMP_CKPT_DIR          = os.path.join(CKPT_DIR, "adversarial", "ramp")
+CLEAN_TRADES_CKPT_DIR      = os.path.join(CKPT_DIR, "clean", "trades")
+CLEAN_RAMP_CKPT_DIR        = os.path.join(CKPT_DIR, "clean", "ramp")
 
 # Backward-compatibility aliases:
 ADV_MODEL_CKPT_DIR  = ADV_TRADES_CKPT_DIR
 RAMP_MODEL_CKPT_DIR = ADV_RAMP_CKPT_DIR
 CLEAN_CKPT_DIR      = CLEAN_TRADES_CKPT_DIR
-
-# Centralized settings
-BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 64))
-EPOCHS = 300
-
-# TRADES hyperparameters
-TRADES_BETA = 6.0
-TRADES_EPS_LINF = float(os.environ.get("EPS_LINF", 8.0))
-TRADES_EPS_L2 = float(os.environ.get("EPS_L2", 1.5))
-
-# RAMP hyperparameters
-RAMP_EPS_L1 = float(os.environ.get("RAMP_EPS_L1", 75.0))
-RAMP_LAMBDA_LP = float(os.environ.get("RAMP_LAMBDA_LP", 1.5))
-RAMP_GP_ALPHA = float(os.environ.get("RAMP_GP_ALPHA", 0.5))
-RAMP_STEP_TRAIN = int(os.environ.get("RAMP_STEP_TRAIN", 10))
 
 # Dataset classes
 VISA_CLASSES = [

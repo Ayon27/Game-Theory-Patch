@@ -18,8 +18,9 @@ if _patchguard_dir not in sys.path:
 
 import seed
 from config import (CLASSES, CLASS_PARTITIONS, DATASET, DATASET_DIR, LOGS_DIR,
-                    BATCH_SIZE, EPOCHS, TRADES_BETA, RAMP_EPS_L1, RAMP_LAMBDA_LP,
-                    RAMP_GP_ALPHA, RAMP_STEP_TRAIN, get_ckpt_dir, log)
+                    BATCH_SIZE, EPOCHS, TRADES_BETA, TRADES_EPS_LINF, TRADES_EPS_L2,
+                    RAMP_EPS_L1, RAMP_LAMBDA_LP, RAMP_GP_ALPHA, RAMP_STEP_TRAIN,
+                    get_ckpt_dir, log)
 
 from patchguard import PatchGuard
 from utils import get_dataloader, save_model, log_loss
@@ -49,8 +50,12 @@ def parse_args():
     # Attack & Method Hyperparameters
     parser.add_argument("--step_train", type=int, default=None,
                         help="Attack steps for training (default: 50 for trades, 10 for ramp).")
-    parser.add_argument("--epsilon_train", type=float, default=None,
-                        help="Perturbation budget: for Linf in 0-255 scale (default: 8.0); for L2 float budget (default: 1.5).")
+    parser.add_argument("--epsilon_train", "--eps", type=float, default=None, dest="epsilon_train",
+                        help="Perturbation budget: Linf in 0-255 scale (default: 8.0); L2 float budget (default: 2.0).")
+    parser.add_argument("--eps_l2", type=float, default=None,
+                        help="Explicit L2 perturbation budget in float scale (e.g. 1.5, 3.0, 5.0). Automatically sets --norm l2.")
+    parser.add_argument("--checkpoint_dir", type=str, default=None,
+                        help="Custom checkpoint directory override.")
     parser.add_argument("--beta", type=float, default=TRADES_BETA,
                         help=f"TRADES robust-term weight (default: {TRADES_BETA}).")
     parser.add_argument("--ramp_eps_l1", type=float, default=RAMP_EPS_L1,
@@ -70,7 +75,7 @@ def log_components(epoch, class_name, stats, filepath):
 
 
 def train_single_class_trades(cls, args, target_dir, log_file, device):
-    tag = f"l2_pgd{args.step_train}" if args.norm == "l2" else f"pgd{args.step_train}"
+    tag = f"l2_eps{args.epsilon_train:.1f}_pgd{args.step_train}" if args.norm == "l2" else f"pgd{args.step_train}"
     ckpt_subdir = os.path.join(target_dir, f"checkpoints_{DATASET}_{cls}_{tag}")
     os.makedirs(ckpt_subdir, exist_ok=True)
     loss_log_path = os.path.join(ckpt_subdir, f"loss_log_{DATASET}_{cls}.txt")
@@ -110,9 +115,23 @@ def train_single_class_trades(cls, args, target_dir, log_file, device):
         if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
             log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f} (Nat: {stats['natural']:.4f}, KL: {stats['kl']:.4f})", log_file)
 
-    final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
-    save_model(model, final_path)
-    log(f"Model saved to: {final_path}", log_file)
+    if args.norm == "l2":
+        eps_tag = f"eps{args.epsilon_train:.1f}"
+        final_path_eps = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}_{eps_tag}.pth")
+        save_model(model, final_path_eps)
+        final_path_std = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
+        if not os.path.exists(final_path_std) or os.path.realpath(final_path_std) != os.path.realpath(final_path_eps):
+            try:
+                if os.path.exists(final_path_std):
+                    os.remove(final_path_std)
+                os.link(final_path_eps, final_path_std)
+            except Exception:
+                save_model(model, final_path_std)
+        log(f"Model saved to: {final_path_eps} (and {final_path_std})", log_file)
+    else:
+        final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
+        save_model(model, final_path)
+        log(f"Model saved to: {final_path}", log_file)
 
 
 def train_single_class_ramp(cls, args, target_dir, log_file, device):
@@ -172,6 +191,11 @@ def main():
     args = parse_args()
     set_seed(args.seed)
 
+    if args.eps_l2 is not None:
+        args.method = "trades_l2"
+        args.norm = "l2"
+        args.epsilon_train = args.eps_l2
+
     # Reconcile method and norm
     if args.method == "trades_l2" or (args.norm and args.norm.lower() == "l2"):
         args.method = "trades_l2"
@@ -186,7 +210,7 @@ def main():
         args.step_train = 10 if args.method == "ramp" else 50
 
     if args.epsilon_train is None:
-        args.epsilon_train = 1.5 if args.norm == "l2" else (8.0 / 255.0)
+        args.epsilon_train = TRADES_EPS_L2 if args.norm == "l2" else (TRADES_EPS_LINF / 255.0)
     else:
         if args.norm == "linf" and args.epsilon_train > 1.0:
             args.epsilon_train /= 255.0
@@ -204,11 +228,16 @@ def main():
         target_classes = CLASSES
         part_str = "all"
 
-    target_dir = get_ckpt_dir("adversarial", args.method)
+    if args.checkpoint_dir:
+        target_dir = args.checkpoint_dir
+    else:
+        target_dir = get_ckpt_dir("adversarial", args.method, eps=args.epsilon_train if args.norm == "l2" else None)
+
+    method_tag = f"trades_l2_eps{args.epsilon_train:.1f}" if args.norm == "l2" else args.method
     if args.log_file:
         log_file = args.log_file
     else:
-        log_file = os.path.join(LOGS_DIR, f"train_adv_{args.method}_{part_str}.log")
+        log_file = os.path.join(LOGS_DIR, f"train_adv_{method_tag}_{part_str}.log")
 
     os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
     with open(log_file, "w") as f:

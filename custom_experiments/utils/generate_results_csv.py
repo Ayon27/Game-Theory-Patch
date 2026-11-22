@@ -25,7 +25,7 @@ _core_dir = os.path.join(_workspace, "custom_experiments", "core")
 if _core_dir not in sys.path:
     sys.path.append(_core_dir)
 
-from config import CLASSES, DATASET, LOGS_DIR, CUSTOM_EXP_DIR, RESULTS_DIR
+from config import CLASSES, DATASET, LOGS_DIR, CUSTOM_EXP_DIR, RESULTS_DIR, TRADES_EPS_L2
 
 ATTACK_KEYS = ["pgd_linf", "apgd_linf", "apgd_l2", "apgd_l1", "pgd_l0"]
 ATTACK_COLUMNS = [
@@ -43,22 +43,6 @@ METRIC_DISPLAY_NAMES = [
     ("APGD L1 (100 steps)", "apgd_l1"),
     ("PGD L0 (100 steps)", "pgd_l0"),
 ]
-
-# Baseline clean results from verified reference runs (VisA)
-CLEAN_REFERENCE_VISA = {
-    "candle":      {"clean_img": 0.8491, "clean_pix": 0.9100, "pgd_linf_img": 0.2014, "pgd_linf_pix": 0.0029, "apgd_linf_img": 0.5927, "apgd_linf_pix": 0.0034, "apgd_l2_img": 0.3207, "apgd_l2_pix": 0.0104, "apgd_l1_img": 0.1965, "apgd_l1_pix": 0.0395, "pgd_l0_img": 0.2461, "pgd_l0_pix": 0.3208},
-    "capsules":    {"clean_img": 0.8037, "clean_pix": 0.9619, "pgd_linf_img": 0.1737, "pgd_linf_pix": 0.0045, "apgd_linf_img": 0.1255, "apgd_linf_pix": 0.0018, "apgd_l2_img": 0.0343, "apgd_l2_pix": 0.0360, "apgd_l1_img": 0.2793, "apgd_l1_pix": 0.0490, "pgd_l0_img": 0.4307, "pgd_l0_pix": 0.5382},
-    "cashew":      {"clean_img": 0.8264, "clean_pix": 0.9646, "pgd_linf_img": 0.0836, "pgd_linf_pix": 0.0223, "apgd_linf_img": 0.1098, "apgd_linf_pix": 0.0292, "apgd_l2_img": 0.0392, "apgd_l2_pix": 0.4376, "apgd_l1_img": 0.0342, "apgd_l1_pix": 0.5651, "pgd_l0_img": 0.0948, "pgd_l0_pix": 0.8404},
-    "chewinggum":  {"clean_img": 0.9280, "clean_pix": 0.9687, "pgd_linf_img": 0.1930, "pgd_linf_pix": 0.0164, "apgd_linf_img": 0.1290, "apgd_linf_pix": 0.0228, "apgd_l2_img": 0.1790, "apgd_l2_pix": 0.3979, "apgd_l1_img": 0.1746, "apgd_l1_pix": 0.4552, "pgd_l0_img": 0.3758, "pgd_l0_pix": 0.7514},
-    "fryum":       {"clean_img": 0.9314, "clean_pix": 0.9486, "pgd_linf_img": 0.1418, "pgd_linf_pix": 0.0055, "apgd_linf_img": 0.2130, "apgd_linf_pix": 0.0055, "apgd_l2_img": 0.2420, "apgd_l2_pix": 0.0853, "apgd_l1_img": 0.3878, "apgd_l1_pix": 0.3231, "pgd_l0_img": 0.1204, "pgd_l0_pix": 0.8940},
-    "macaroni1":   {"clean_img": 0.8177, "clean_pix": 0.9419, "pgd_linf_img": 0.1117, "pgd_linf_pix": 0.0066, "apgd_linf_img": 0.2138, "apgd_linf_pix": 0.0065, "apgd_l2_img": 0.1819, "apgd_l2_pix": 0.0920, "apgd_l1_img": 0.2194, "apgd_l1_pix": 0.1367, "pgd_l0_img": 0.2743, "pgd_l0_pix": 0.6267},
-    "macaroni2":   {"clean_img": 0.6650, "clean_pix": 0.8662, "pgd_linf_img": 0.0225, "pgd_linf_pix": 0.0046, "apgd_linf_img": 0.0075, "apgd_linf_pix": 0.0052, "apgd_l2_img": 0.2717, "apgd_l2_pix": 0.0276, "apgd_l1_img": 0.0617, "apgd_l1_pix": 0.0344, "pgd_l0_img": 0.7101, "pgd_l0_pix": 0.3666},
-    "pcb1":        {"clean_img": 0.9079, "clean_pix": 0.9820, "pgd_linf_img": 0.2081, "pgd_linf_pix": 0.0166, "apgd_linf_img": 0.4354, "apgd_linf_pix": 0.0079, "apgd_l2_img": 0.4011, "apgd_l2_pix": 0.4670, "apgd_l1_img": 0.1351, "apgd_l1_pix": 0.7136, "pgd_l0_img": 0.3394, "pgd_l0_pix": 0.8962},
-    "pcb2":        {"clean_img": 0.9593, "clean_pix": 0.9604, "pgd_linf_img": 0.3278, "pgd_linf_pix": 0.0074, "apgd_linf_img": 0.1457, "apgd_linf_pix": 0.0045, "apgd_l2_img": 0.1476, "apgd_l2_pix": 0.0539, "apgd_l1_img": 0.3567, "apgd_l1_pix": 0.3115, "pgd_l0_img": 0.5873, "pgd_l0_pix": 0.6427},
-    "pcb3":        {"clean_img": 0.9049, "clean_pix": 0.9812, "pgd_linf_img": 0.1168, "pgd_linf_pix": 0.0105, "apgd_linf_img": 0.1642, "apgd_linf_pix": 0.0084, "apgd_l2_img": 0.3016, "apgd_l2_pix": 0.2322, "apgd_l1_img": 0.2481, "apgd_l1_pix": 0.3019, "pgd_l0_img": 0.3070, "pgd_l0_pix": 0.6833},
-    "pcb4":        {"clean_img": 0.9665, "clean_pix": 0.9419, "pgd_linf_img": 0.2914, "pgd_linf_pix": 0.0194, "apgd_linf_img": 0.2650, "apgd_linf_pix": 0.0169, "apgd_l2_img": 0.2812, "apgd_l2_pix": 0.1079, "apgd_l1_img": 0.2029, "apgd_l1_pix": 0.3897, "pgd_l0_img": 0.4621, "pgd_l0_pix": 0.8067},
-    "pipe_fryum":  {"clean_img": 0.8750, "clean_pix": 0.9874, "pgd_linf_img": 0.1122, "pgd_linf_pix": 0.0200, "apgd_linf_img": 0.0334, "apgd_linf_pix": 0.0151, "apgd_l2_img": 0.4082, "apgd_l2_pix": 0.4711, "apgd_l1_img": 0.5482, "apgd_l1_pix": 0.7658, "pgd_l0_img": 0.2776, "pgd_l0_pix": 0.9308},
-}
 
 
 def parse_clean_from_log(text):
@@ -141,12 +125,13 @@ def format_table(header, rows, avg_row=None):
     return "\n".join(lines)
 
 
-def generate_report(model="trades_l2", dataset="visa", out_path=None):
+def generate_report(model="trades_l2", dataset="visa", eps_l2=None, out_path=None):
     # Resolve model tag for searching logs
-    if model in ["trades_l2", "trades-l2"]:
-        search_tag = "trades_l2"
-        method_title = "ADVERSARIAL MODEL (TRADES L2)"
-        summary_title = "TRADES L2 ADV MODEL"
+    if "trades_l2" in model or model == "trades-l2":
+        eps_val = float(eps_l2) if eps_l2 is not None else TRADES_EPS_L2
+        search_tag = f"trades_l2_eps{eps_val:.1f}"
+        method_title = f"ADVERSARIAL MODEL (TRADES L2 EPS{eps_val:.1f})"
+        summary_title = f"TRADES L2 (EPS{eps_val:.1f}) ADV MODEL"
     elif model in ["trades", "trades_linf"]:
         search_tag = "adv_model"
         method_title = "ADVERSARIAL MODEL (TRADES)"
@@ -162,6 +147,9 @@ def generate_report(model="trades_l2", dataset="visa", out_path=None):
 
     clean_data, attack_data = collect_results_for_model(search_tag, dataset)
 
+    # Collect clean baseline model data from logs (not hardcoded)
+    clean_baseline_clean, clean_baseline_attacks = collect_results_for_model("clean_model", dataset)
+
     # 1. Clean Table
     clean_header = ["Class", "Clean Image AUC", "Clean Pixel AUC"]
     for img_col, pix_col in ATTACK_COLUMNS:
@@ -172,23 +160,26 @@ def generate_report(model="trades_l2", dataset="visa", out_path=None):
     clean_counts = defaultdict(int)
 
     for cls in CLASSES:
-        ref = CLEAN_REFERENCE_VISA.get(cls, {})
-        c_img = ref.get("clean_img")
-        c_pix = ref.get("clean_pix")
+        c_pair = clean_baseline_clean.get(cls)
+        c_img = c_pair[0] if c_pair else None
+        c_pix = c_pair[1] if c_pair else None
         row = [cls, f"{c_img:.4f}" if c_img is not None else "N/A", f"{c_pix:.4f}" if c_pix is not None else "N/A"]
         if c_img is not None:
             clean_sums["clean_img"] += c_img
             clean_sums["clean_pix"] += c_pix
             clean_counts["clean"] += 1
 
+        cls_attacks = clean_baseline_attacks.get(cls, {})
         for atk in ATTACK_KEYS:
-            a_img = ref.get(f"{atk}_img")
-            a_pix = ref.get(f"{atk}_pix")
-            row.extend([f"{a_img:.4f}" if a_img is not None else "N/A", f"{a_pix:.4f}" if a_pix is not None else "N/A"])
-            if a_img is not None:
+            pair = cls_attacks.get(atk)
+            if pair is not None:
+                a_img, a_pix = pair
+                row.extend([f"{a_img:.4f}", f"{a_pix:.4f}"])
                 clean_sums[f"{atk}_img"] += a_img
                 clean_sums[f"{atk}_pix"] += a_pix
                 clean_counts[atk] += 1
+            else:
+                row.extend(["N/A", "N/A"])
         clean_rows.append(row)
 
     clean_avg = ["Average"]
@@ -310,15 +301,22 @@ def main():
     parser = argparse.ArgumentParser(description="Generate 3-table Evaluation Summary CSV")
     parser.add_argument("--model", type=str, default="trades_l2",
                         help="Target model evaluated: 'trades_l2', 'trades', or 'ramp' (default: 'trades_l2').")
+    parser.add_argument("--eps_l2", "--eps", type=float, default=None, dest="eps_l2",
+                        help="L2 epsilon for disambiguation (e.g. 1.5, 3.0, 5.0).")
     parser.add_argument("--dataset", type=str, default=DATASET,
                         help="Dataset evaluated: 'visa' or 'mvtec' (default: from config).")
     parser.add_argument("--out", type=str, default=None,
                         help="Output CSV filepath (default: results/results_<dataset>_<model>.csv).")
     args = parser.parse_args()
 
-    default_out = os.path.join(RESULTS_DIR, f"results_{args.dataset}_{args.model}.csv")
+    if "trades_l2" in args.model or args.model == "trades-l2":
+        eps_val = float(args.eps_l2) if args.eps_l2 is not None else TRADES_EPS_L2
+        default_out = os.path.join(RESULTS_DIR, f"results_{args.dataset}_trades_l2_eps{eps_val:.1f}.csv")
+    else:
+        default_out = os.path.join(RESULTS_DIR, f"results_{args.dataset}_{args.model}.csv")
+
     out_path = args.out or default_out
-    generate_report(args.model, args.dataset, out_path)
+    generate_report(args.model, args.dataset, args.eps_l2, out_path)
 
 
 if __name__ == "__main__":

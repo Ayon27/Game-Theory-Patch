@@ -11,7 +11,7 @@ if _core_dir not in sys.path:
 import seed
 from eval_utils import parse_auc, print_and_log_summary
 from config import (CLASSES, CLASS_PARTITIONS, DATASET, DATASET_DIR, LOGS_DIR,
-                    CUSTOM_EXP_DIR, BATCH_SIZE, get_ckpt_dir, log, run_command)
+                    CUSTOM_EXP_DIR, BATCH_SIZE, TRADES_EPS_L2, get_ckpt_dir, log, run_command)
 
 ATTACK_CHOICES = ["all", "clean", "pgd_linf", "apgd_linf", "apgd_l2", "apgd_l1", "pgd_l0"]
 MODEL_CHOICES = ["trades", "trades_l2", "ramp", "clean", "clean_trades", "clean_ramp"]
@@ -19,8 +19,10 @@ MODEL_CHOICES = ["trades", "trades_l2", "ramp", "clean", "clean_trades", "clean_
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Unified Adversarial Attack Evaluation Suite")
-    parser.add_argument("--model", type=str, default="trades", choices=MODEL_CHOICES,
-                        help="Target model to evaluate: 'trades', 'trades_l2', 'ramp', or 'clean' (default: 'trades linf').")
+    parser.add_argument("--model", type=str, default="trades",
+                        help="Target model to evaluate: 'trades', 'trades_l2', 'ramp', or 'clean' (default: 'trades').")
+    parser.add_argument("--eps_l2", "--eps", type=float, default=None, dest="eps_l2",
+                        help="L2 epsilon of the model to evaluate")
     parser.add_argument("--attack", type=str, default="all", choices=ATTACK_CHOICES,
                         help="Attack to evaluate or 'all' for the full 5-attack suite (default: 'all').")
     parser.add_argument("--classes", type=str, nargs="+", help="Specific class names to evaluate.")
@@ -35,15 +37,16 @@ def parse_args():
     return parser.parse_args()
 
 
-def resolve_model_info(model_arg, custom_ckpt_dir=None, custom_save_name=None):
+def resolve_model_info(model_arg, custom_ckpt_dir=None, custom_save_name=None, eps_l2=None):
     if custom_ckpt_dir:
         ckpt_dir = custom_ckpt_dir
         tag = custom_save_name or "custom_model"
         title = f"CUSTOM MODEL ({ckpt_dir})"
-    elif model_arg in ["trades_l2", "trades-l2"]:
-        ckpt_dir = get_ckpt_dir("adversarial", "trades_l2")
-        tag = "trades_l2_model"
-        title = "ADVERSARIAL (TRADES L2) MODEL"
+    elif "trades_l2" in model_arg or model_arg == "trades-l2":
+        eps_val = float(eps_l2) if eps_l2 is not None else TRADES_EPS_L2
+        ckpt_dir = get_ckpt_dir("adversarial", "trades_l2", eps=eps_val)
+        tag = f"trades_l2_eps{eps_val:.1f}_model"
+        title = f"ADVERSARIAL (TRADES L2 EPS{eps_val:.1f}) MODEL"
     elif model_arg in ["trades", "trades_linf", "trades-linf"]:
         ckpt_dir = get_ckpt_dir("adversarial", "trades")
         tag = "adv_model"
@@ -143,6 +146,10 @@ def evaluate_attack_suite(target_attacks, target_classes, ckpt_dir, exp_tag, mod
 
     for cls in target_classes:
         model_path = os.path.join(ckpt_dir, f"patchguard_{DATASET}_{cls}.pth")
+        if not os.path.exists(model_path) and os.path.exists(ckpt_dir):
+            candidates = [f for f in os.listdir(ckpt_dir) if f.startswith(f"patchguard_{DATASET}_{cls}") and f.endswith(".pth")]
+            if candidates:
+                model_path = os.path.join(ckpt_dir, sorted(candidates)[0])
         if not os.path.exists(model_path):
             log(f"Checkpoint for {cls} NOT FOUND at {model_path}. Skipping.", base_log_file)
             continue
@@ -208,7 +215,7 @@ def main():
         target_classes = CLASSES
         part_str = "all"
 
-    ckpt_dir, exp_tag, model_title = resolve_model_info(args.model, args.checkpoint_dir, args.save_exp_name)
+    ckpt_dir, exp_tag, model_title = resolve_model_info(args.model, args.checkpoint_dir, args.save_exp_name, args.eps_l2)
 
     if args.log_file:
         base_log_file = args.log_file
