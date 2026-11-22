@@ -78,9 +78,6 @@ def train_single_class_clean(cls, args, target_dirs, log_file, device):
         if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
             log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f}", log_file)
 
-        if (epoch % 20 == 0) and (epoch > int(args.epochs / 2)):
-            save_model(model, os.path.join(ckpt_subdir, f"patchguard_epoch_{epoch}.pth"))
-
     # Save to all target dirs
     for t_dir in target_dirs:
         final_path = os.path.join(t_dir, f"patchguard_{DATASET}_{cls}.pth")

@@ -81,20 +81,20 @@ def train_step_clean(model, anomaly_generator, train_loader, optimizer, criterio
 
 
 def train_step_trades(model, anomaly_generator, train_loader, optimizer, criterion, use_reg,
-                      device, beta, step_train, eps_train, generator, use_tqdm=True):
+                      device, beta, step_train, eps_train, generator, norm="linf", use_tqdm=True):
     model.train()
     total_sample = 0
     total_loss = 0.0
     totals = {"natural": 0.0, "kl": 0.0, "reg_adv": 0.0}
 
-    it = tqdm(train_loader, disable=not use_tqdm, desc="TRADES Training")
+    it = tqdm(train_loader, disable=not use_tqdm, desc=f"TRADES ({norm.upper()}) Training")
     for batch in it:
         # 1. Normal branch
         normal_images = batch[0].to(device)
         normal_masks = torch.zeros(normal_images.shape[0], model.num_patches, device=device)
         loss_norm, stats_norm = trades_branch_loss(
             model, normal_images, normal_masks, criterion, beta, use_reg,
-            adv_train=True, epsilon=eps_train, num_iter=step_train, generator=generator
+            adv_train=True, epsilon=eps_train, num_iter=step_train, norm=norm, generator=generator
         )
 
         # 2. Pseudo-anomalous branch
@@ -106,7 +106,7 @@ def train_step_trades(model, anomaly_generator, train_loader, optimizer, criteri
 
         loss_anom, stats_anom = trades_branch_loss(
             model, augmented_images, augmented_masks, criterion, beta, use_reg,
-            adv_train=True, epsilon=eps_train, num_iter=step_train, generator=generator
+            adv_train=True, epsilon=eps_train, num_iter=step_train, norm=norm, generator=generator
         )
 
         loss = loss_norm + loss_anom

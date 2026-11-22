@@ -32,8 +32,10 @@ from defenses.ramp import gp_model_fusion
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Unified Adversarial Model Training (TRADES & RAMP)")
-    parser.add_argument("--method", type=str, default="trades", choices=["trades", "ramp"],
-                        help="Adversarial defense method to train: 'trades' or 'ramp' (default: 'trades').")
+    parser.add_argument("--method", type=str, default="trades", choices=["trades", "ramp", "trades_l2", "trades_linf"],
+                        help="Adversarial defense method to train: 'trades', 'trades_l2', or 'ramp' (default: 'trades').")
+    parser.add_argument("--norm", type=str, default=None, choices=["linf", "l2"],
+                        help="Perturbation norm for TRADES: 'linf' or 'l2' (default: inferred from method or 'linf').")
     parser.add_argument("--part", type=int, choices=sorted(CLASS_PARTITIONS),
                         help=f"Partition index (1-{len(CLASS_PARTITIONS)}), each handles 2 classes.")
     parser.add_argument("--classes", type=str, nargs="+", help="Specific class names to train.")
@@ -47,8 +49,8 @@ def parse_args():
     # Attack & Method Hyperparameters
     parser.add_argument("--step_train", type=int, default=None,
                         help="Attack steps for training (default: 50 for trades, 10 for ramp).")
-    parser.add_argument("--epsilon_train", type=float, default=8.0,
-                        help="Linf perturbation budget in 0-255 scale (default: 8.0).")
+    parser.add_argument("--epsilon_train", type=float, default=None,
+                        help="Perturbation budget: for Linf in 0-255 scale (default: 8.0); for L2 float budget (default: 1.5).")
     parser.add_argument("--beta", type=float, default=TRADES_BETA,
                         help=f"TRADES robust-term weight (default: {TRADES_BETA}).")
     parser.add_argument("--ramp_eps_l1", type=float, default=RAMP_EPS_L1,
@@ -68,7 +70,8 @@ def log_components(epoch, class_name, stats, filepath):
 
 
 def train_single_class_trades(cls, args, target_dir, log_file, device):
-    ckpt_subdir = os.path.join(target_dir, f"checkpoints_{DATASET}_{cls}_pgd{args.step_train}")
+    tag = f"l2_pgd{args.step_train}" if args.norm == "l2" else f"pgd{args.step_train}"
+    ckpt_subdir = os.path.join(target_dir, f"checkpoints_{DATASET}_{cls}_{tag}")
     os.makedirs(ckpt_subdir, exist_ok=True)
     loss_log_path = os.path.join(ckpt_subdir, f"loss_log_{DATASET}_{cls}.txt")
     open(loss_log_path, "w").close()
@@ -89,14 +92,15 @@ def train_single_class_trades(cls, args, target_dir, log_file, device):
     generator = torch.Generator(device=device)
     generator.manual_seed(args.seed)
 
-    log(f"TRADES training | eps={args.epsilon_train * 255:.1f}/255 steps={args.step_train} beta={args.beta}", log_file)
+    eps_display = f"{args.epsilon_train:.3f}" if args.norm == "l2" else f"{args.epsilon_train * 255:.1f}/255"
+    log(f"TRADES [{args.norm.upper()}] training | eps={eps_display} steps={args.step_train} beta={args.beta}", log_file)
 
-    it = tqdm(range(args.epochs), disable=not args.use_tqdm, desc=f"TRADES [{cls}]")
+    it = tqdm(range(args.epochs), disable=not args.use_tqdm, desc=f"TRADES {args.norm.upper()} [{cls}]")
     for epoch in it:
         total_loss, stats = train_step_trades(
             model, anomaly_generator, train_loader, optimizer, criterion,
             use_reg=True, device=device, beta=args.beta, step_train=args.step_train,
-            eps_train=args.epsilon_train, generator=generator, use_tqdm=args.use_tqdm
+            eps_train=args.epsilon_train, generator=generator, norm=args.norm, use_tqdm=args.use_tqdm
         )
         lr_scheduler.step()
         it.set_postfix(loss=total_loss, nat=stats["natural"], rob_kl=stats["kl"])
@@ -105,9 +109,6 @@ def train_single_class_trades(cls, args, target_dir, log_file, device):
 
         if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
             log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f} (Nat: {stats['natural']:.4f}, KL: {stats['kl']:.4f})", log_file)
-
-        if (epoch % 20 == 0) and (epoch > int(args.epochs / 2)):
-            save_model(model, os.path.join(ckpt_subdir, f"patchguard_epoch_{epoch}.pth"))
 
     final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
     save_model(model, final_path)
@@ -162,9 +163,6 @@ def train_single_class_ramp(cls, args, target_dir, log_file, device):
         if epoch == 0 or (epoch + 1) % 50 == 0 or (epoch + 1) == args.epochs:
             log(f"Epoch {epoch+1}/{args.epochs} - Loss: {total_loss:.4f} (Max: {stats['loss_max']:.4f}, KL: {stats['loss_kl']:.4f}, L1: {stats['pct_l1']:.1f}%)", log_file)
 
-        if (epoch % 20 == 0) and (epoch > int(args.epochs / 2)):
-            save_model(model_adv, os.path.join(ckpt_subdir, f"patchguard_epoch_{epoch}.pth"))
-
     final_path = os.path.join(target_dir, f"patchguard_{DATASET}_{cls}.pth")
     save_model(model_adv, final_path)
     log(f"Model saved to: {final_path}", log_file)
@@ -174,10 +172,24 @@ def main():
     args = parse_args()
     set_seed(args.seed)
 
-    if args.step_train is None:
-        args.step_train = 50 if args.method == "trades" else RAMP_STEP_TRAIN
+    # Reconcile method and norm
+    if args.method == "trades_l2" or (args.norm and args.norm.lower() == "l2"):
+        args.method = "trades_l2"
+        args.norm = "l2"
+    elif args.method in ["trades", "trades_linf"]:
+        args.norm = "linf" if args.norm is None else args.norm.lower()
+        args.method = "trades"
+    else:  # ramp
+        args.norm = "linf"
 
-    args.epsilon_train /= 255.0
+    if args.step_train is None:
+        args.step_train = 10 if args.method == "ramp" else 50
+
+    if args.epsilon_train is None:
+        args.epsilon_train = 1.5 if args.norm == "l2" else (8.0 / 255.0)
+    else:
+        if args.norm == "linf" and args.epsilon_train > 1.0:
+            args.epsilon_train /= 255.0
 
     if args.classes:
         unknown = [c for c in args.classes if c not in CLASSES]
@@ -202,8 +214,10 @@ def main():
     with open(log_file, "w") as f:
         f.write("")
 
+    eps_str = f"{args.epsilon_train:.3f}" if args.norm == "l2" else f"{args.epsilon_train * 255:.1f}/255"
     log("=" * 60, log_file)
     log(f"STARTING ADVERSARIAL MODEL TRAINING ({DATASET.upper()} {args.method.upper()} {part_str.upper()})", log_file)
+    log(f"Norm: {args.norm.upper()} | Budget: {eps_str} | Steps: {args.step_train}", log_file)
     log(f"Classes to train: {target_classes}", log_file)
     log(f"Target Checkpoint Dir: {target_dir}", log_file)
     log("=" * 60, log_file)
@@ -214,7 +228,7 @@ def main():
     for cls in target_classes:
         log(f"\nTraining Class: {cls} with {args.method.upper()}", log_file)
         try:
-            if args.method == "trades":
+            if "trades" in args.method:
                 train_single_class_trades(cls, args, target_dir, log_file, device)
             else:
                 train_single_class_ramp(cls, args, target_dir, log_file, device)

@@ -75,9 +75,6 @@ def train(model, anomaly_generator, train_loader, optimizer, lr_scheduler, crite
         epoch_iterator.set_postfix(loss=total_loss)
         log_loss(epoch, total_loss, loss_log_path)
 
-        if (epoch % 20 == 0) and (epoch > int(epochs / 2)):
-            save_model(model, os.path.join(ckpt_path, f"patchguard_epoch_{epoch}.pth"))
-
 
 def run_train(args):
     set_seed(args.seed)

@@ -1,4 +1,4 @@
-# PatchGuard + TRADES
+# PatchGuard + TRADES (Multi-Norm Defense: L_inf & L_2)
 
 Continuation of Project_Patch. Everything is identical (model, data, pseudo-anomalies,
 optimizer, schedule, regularizer, evaluation attacks) except the adversarial training loss:
@@ -11,26 +11,40 @@ L = sum_j BCE(s_j(x), m_j) + R_attn(x)                                    (natur
 ```
 
 - Sums over patches, mean over images (PatchGuard's reduction), computed separately for the
-  normal and the pseudo-anomalous half of each batch, as in Project_Patch.
-- `x_adv`: TRADES inner maximization of the summed KL, eval mode, start `x + 0.001 * N(0, I)`,
-  signed steps `alpha = 2.5 * eps / steps`, eps = 8/255, 50 steps (Project_Patch's budget).
+  normal and the pseudo-anomalous half of each batch.
+- **Threat Models**:
+  - **L_inf**: Signed gradient steps `alpha = 2.5 * eps / steps`, eps = 8/255, 50 steps.
+  - **L_2**: Normalized gradient steps `alpha = 2.5 * eps / steps`, eps = 1.5, 50 steps, with Euclidean ball projection.
 - `beta = 6.0` by default (`--beta`). The clean side of the KL is not detached.
-- Clean models (`--no_adv_train`) use exactly PatchGuard's clean loss.
+- Checkpoints are saved to:
+  - `custom_experiments/checkpoints/adversarial/trades/` (for Linf)
+  - `custom_experiments/checkpoints/adversarial/trades_l2/` (for L2)
 
-Code: `patchguard/trades.py` (new), `patchguard/train_model.py` (train step), `patchguard/main.py`
-(`--beta`). Checkpoints keep PatchGuard's names (`patchguard_<dataset>_<class>.pth`) and state-dict
-format, so they load in Project_Patch and vice versa.
+## Training & Switching Norms
 
-## Run (from `custom_experiments/`)
+### 1. Single Command / Local Run (from `custom_experiments/`)
 
 ```bash
 export PP_DATASET=visa            # or mvtec
-# export PP_DATASET_DIR=/path/to/VisA   # default: data/VisA (or MVTec)
 
-python -u training/train_adv_model.py --part 1      # TRADES model, classes of partition 1
-python -u training/train_clean_model.py --part 1    # clean model
-python -u attacks/adv_model/apgd_l1_attack.py       # any evaluation script, as in Project_Patch
+# Train TRADES with L_2 norm (eps=1.5, 50 steps):
+python -u training/train_adv_model.py --method trades_l2 --classes candle
+# or equivalently:
+python -u training/train_adv_model.py --method trades --norm l2 --epsilon_train 1.5 --classes candle
+
+# Train TRADES with L_inf norm (eps=8/255, 50 steps):
+python -u training/train_adv_model.py --method trades --norm linf --epsilon_train 8.0 --classes candle
+
+# Evaluate trained model across all 5 attacks (PGD Linf, APGD Linf, APGD L2, APGD L1, PGD L0):
+python -u attacks/evaluate.py --model trades_l2 --classes candle --attack all
+python -u attacks/evaluate.py --model trades --classes candle --attack all
 ```
 
-Logs: `custom_experiments/logs/<dataset>/`. Per-epoch loss components (natural, kl, reg_adv)
-are appended to `patchguard/loss_log.txt`. SLURM templates: `custom_experiments/sbatch_configs.txt`.
+### 2. Generate Final 3-Table Results CSV
+
+Once evaluations finish, generate the standardized 3-table comparison report matching `results/results_visa_trades.csv`:
+
+```bash
+python custom_experiments/utils/generate_results_csv.py --model trades_l2 --dataset visa
+# Generates results/results_visa_trades_l2.csv
+```

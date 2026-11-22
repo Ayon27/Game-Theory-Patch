@@ -14,13 +14,13 @@ from config import (CLASSES, CLASS_PARTITIONS, DATASET, DATASET_DIR, LOGS_DIR,
                     CUSTOM_EXP_DIR, BATCH_SIZE, get_ckpt_dir, log, run_command)
 
 ATTACK_CHOICES = ["all", "clean", "pgd_linf", "apgd_linf", "apgd_l2", "apgd_l1", "pgd_l0"]
-MODEL_CHOICES = ["trades", "ramp", "clean", "clean_trades", "clean_ramp"]
+MODEL_CHOICES = ["trades", "trades_l2", "ramp", "clean", "clean_trades", "clean_ramp"]
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Unified Adversarial Attack Evaluation Suite")
     parser.add_argument("--model", type=str, default="trades", choices=MODEL_CHOICES,
-                        help="Target model to evaluate: 'trades', 'ramp', or 'clean' (default: 'trades').")
+                        help="Target model to evaluate: 'trades', 'trades_l2', 'ramp', or 'clean' (default: 'trades linf').")
     parser.add_argument("--attack", type=str, default="all", choices=ATTACK_CHOICES,
                         help="Attack to evaluate or 'all' for the full 5-attack suite (default: 'all').")
     parser.add_argument("--classes", type=str, nargs="+", help="Specific class names to evaluate.")
@@ -40,10 +40,14 @@ def resolve_model_info(model_arg, custom_ckpt_dir=None, custom_save_name=None):
         ckpt_dir = custom_ckpt_dir
         tag = custom_save_name or "custom_model"
         title = f"CUSTOM MODEL ({ckpt_dir})"
-    elif model_arg == "trades":
+    elif model_arg in ["trades_l2", "trades-l2"]:
+        ckpt_dir = get_ckpt_dir("adversarial", "trades_l2")
+        tag = "trades_l2_model"
+        title = "ADVERSARIAL (TRADES L2) MODEL"
+    elif model_arg in ["trades", "trades_linf", "trades-linf"]:
         ckpt_dir = get_ckpt_dir("adversarial", "trades")
         tag = "adv_model"
-        title = "ADVERSARIAL (TRADES) MODEL"
+        title = "ADVERSARIAL (TRADES LINF) MODEL"
     elif model_arg == "ramp":
         ckpt_dir = get_ckpt_dir("adversarial", "ramp")
         tag = "ramp_model"

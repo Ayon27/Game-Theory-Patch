@@ -44,12 +44,18 @@ def patch_kl(scores_natural, scores_adv):
     return bernoulli_kl_with_logits(scores_natural, scores_adv).sum(dim=1).mean()
 
 
-def trades_pgd_attack(model, images, epsilon, num_iter, generator=None, init_std=TRADES_INIT_STD):
+def trades_pgd_attack(model, images, epsilon, num_iter, norm="linf", generator=None, init_std=TRADES_INIT_STD):
     """
-    TRADES inner maximization: argmax_{||x' - x||_inf <= eps} sum_j KL(p_j(x) || p_j(x')).
+    TRADES inner maximization: argmax_{||x' - x||_p <= eps} sum_j KL(p_j(x) || p_j(x')).
+    Supports both L_inf and L_2 perturbation threat models:
+      - 'linf': Signed gradient step with L_inf box projection [x - eps, x + eps].
+      - 'l2'  : L2-normalized gradient step with projection onto the Euclidean eps-ball.
 
     model     : PatchGuard (forward(x) -> patch logits [B, N])
     images    : clean images in [0, 1], [B, C, H, W]
+    epsilon   : perturbation radius (e.g. 8/255 for Linf, 1.5 for L2)
+    num_iter  : number of PGD steps
+    norm      : 'linf' or 'l2' (default: 'linf')
     generator : torch.Generator on the images' device for the random start. A dedicated
                 generator keeps the global RNG streams (dropout, DataLoader, pseudo-anomalies)
                 identical to Project_Patch's PatchGuard training.
@@ -57,6 +63,10 @@ def trades_pgd_attack(model, images, epsilon, num_iter, generator=None, init_std
     """
     if num_iter < 1:
         raise ValueError(f"TRADES attack needs num_iter >= 1, got {num_iter}")
+
+    norm_type = norm.lower()
+    if norm_type not in ["linf", "l_inf", "l2", "l_2"]:
+        raise ValueError(f"Unsupported norm for TRADES: '{norm}'. Expected 'linf' or 'l2'.")
 
     was_training = model.training
     model.eval()
@@ -68,6 +78,7 @@ def trades_pgd_attack(model, images, epsilon, num_iter, generator=None, init_std
         param.requires_grad = False
 
     try:
+        bs = images.shape[0]
         alpha = (2.5 * epsilon) / num_iter
         x_natural = images.clone().detach()
 
@@ -76,17 +87,38 @@ def trades_pgd_attack(model, images, epsilon, num_iter, generator=None, init_std
             scores_natural = model(x_natural)
 
         # Random start: at x_adv == x the KL and its gradient are exactly 0, so a start at x
-        # would never move. Same as the official code: not clamped before the first step.
+        # would never move.
         noise = torch.randn(x_natural.shape, generator=generator,
                             device=x_natural.device, dtype=x_natural.dtype)
         x_adv = x_natural + init_std * noise
+
+        # Project random start to ensure it is strictly within the perturbation ball
+        if norm_type in ["l2", "l_2"]:
+            delta = x_adv - x_natural
+            delta_norm = delta.view(bs, -1).norm(2, dim=-1, keepdim=True).view(bs, 1, 1, 1) + 1e-12
+            factor = torch.clamp(epsilon / delta_norm, max=1.0)
+            x_adv = torch.clamp(x_natural + delta * factor, 0.0, 1.0)
+        else:
+            x_adv = torch.min(torch.max(x_adv, x_natural - epsilon), x_natural + epsilon)
+            x_adv = torch.clamp(x_adv, 0.0, 1.0)
 
         for _ in range(num_iter):
             x_adv = x_adv.detach().requires_grad_(True)
             loss_kl = bernoulli_kl_with_logits(scores_natural, model(x_adv)).sum()
             grad, = torch.autograd.grad(loss_kl, [x_adv])
-            x_adv = x_adv.detach() + alpha * torch.sign(grad.detach())
-            x_adv = torch.min(torch.max(x_adv, x_natural - epsilon), x_natural + epsilon)
+            grad = grad.detach()
+
+            if norm_type in ["linf", "l_inf"]:
+                x_adv = x_adv.detach() + alpha * torch.sign(grad)
+                x_adv = torch.min(torch.max(x_adv, x_natural - epsilon), x_natural + epsilon)
+            else:  # L2 norm
+                grad_norm = grad.view(bs, -1).norm(2, dim=-1, keepdim=True).view(bs, 1, 1, 1) + 1e-12
+                x_adv = x_adv.detach() + alpha * (grad / grad_norm)
+                delta = x_adv - x_natural
+                delta_norm = delta.view(bs, -1).norm(2, dim=-1, keepdim=True).view(bs, 1, 1, 1) + 1e-12
+                factor = torch.clamp(epsilon / delta_norm, max=1.0)
+                x_adv = x_natural + delta * factor
+
             x_adv = torch.clamp(x_adv, 0.0, 1.0)
 
         return x_adv.detach()
@@ -98,7 +130,7 @@ def trades_pgd_attack(model, images, epsilon, num_iter, generator=None, init_std
 
 
 def trades_branch_loss(model, images, masks, criterion, beta, use_reg, adv_train,
-                       epsilon, num_iter, generator=None):
+                       epsilon, num_iter, norm="linf", generator=None):
     """
     TRADES loss for one branch (normal or pseudo-anomalous images), in the caller's (train) mode.
 
@@ -110,7 +142,7 @@ def trades_branch_loss(model, images, masks, criterion, beta, use_reg, adv_train
     if adv_train:
         # Attack before the training forwards, as in TRADES and Project_Patch
         # (no training graph is held in memory during the attack).
-        x_adv = trades_pgd_attack(model, images, epsilon, num_iter, generator)
+        x_adv = trades_pgd_attack(model, images, epsilon, num_iter, norm=norm, generator=generator)
 
     features, attn_weights = model.feature_extractor(images, use_reg)
     scores_natural = model.discriminator(features)
