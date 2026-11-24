@@ -62,10 +62,10 @@ def parse_attack_from_log(text):
     for match in re.finditer(pattern, text):
         atk_raw, cls, img, pix = match.group(1).strip(), match.group(2).strip(), float(match.group(3)), float(match.group(4))
         atk_lower = atk_raw.lower()
-        if "pgd linf" in atk_lower or "pgd_linf" in atk_lower:
-            key = "pgd_linf"
-        elif "apgd linf" in atk_lower or "apgd_linf" in atk_lower:
+        if "apgd linf" in atk_lower or "apgd_linf" in atk_lower:
             key = "apgd_linf"
+        elif "pgd linf" in atk_lower or "pgd_linf" in atk_lower:
+            key = "pgd_linf"
         elif "apgd l2" in atk_lower or "apgd_l2" in atk_lower:
             key = "apgd_l2"
         elif "apgd l1" in atk_lower or "apgd_l1" in atk_lower:
@@ -149,6 +149,15 @@ def generate_report(model="trades_l2", dataset="visa", eps_l2=None, out_path=Non
 
     # Collect clean baseline model data from logs (not hardcoded)
     clean_baseline_clean, clean_baseline_attacks = collect_results_for_model("clean_model", dataset)
+    # Also search original clean baseline runs (slurm_pg_trades_pg_*.out) for PGD Linf if missing
+    clean_pg_clean, clean_pg_attacks = collect_results_for_model("pg_trades_pg", dataset)
+    for cls in CLASSES:
+        if cls in clean_pg_clean and cls not in clean_baseline_clean:
+            clean_baseline_clean[cls] = clean_pg_clean[cls]
+        if cls in clean_pg_attacks:
+            for atk_k, atk_v in clean_pg_attacks[cls].items():
+                if cls not in clean_baseline_attacks or atk_k not in clean_baseline_attacks[cls]:
+                    clean_baseline_attacks[cls][atk_k] = atk_v
 
     # 1. Clean Table
     clean_header = ["Class", "Clean Image AUC", "Clean Pixel AUC"]

@@ -72,6 +72,8 @@ Thumbs.db
 scripts/
 *.csv*
 *.txt
+*.docx
+
 patchguard/data/
 patchguard/data
 
