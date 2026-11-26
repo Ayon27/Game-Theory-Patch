@@ -3,6 +3,19 @@ import tarfile
 import zipfile
 import shutil
 
+
+def _get_data_dir() -> str:
+    env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if os.path.isfile(env_path):
+        with open(env_path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip() == "DATA_DIR":
+                        return v.strip().strip('"').strip("'")
+    return os.environ.get("DATA_DIR", "data")
+
 def download_and_extract(url, dest_path, ext_name, archive_format="tar"):
     os.makedirs(dest_path, exist_ok=True)
     filepath = f"{dest_path}/{ext_name}"
@@ -29,7 +42,7 @@ def download_dataset(dataset):
     dataset = dataset.lower()
 
     if dataset == "mvtec":
-        final_root = "data/MVTec"
+        final_root = os.path.join(_get_data_dir(), "MVTec")
         if os.path.exists(final_root):
             print(f"MVTec dataset already exists at {final_root}. Skipping download.")
         else:
@@ -53,7 +66,7 @@ def download_dataset(dataset):
         shutil.rmtree(temp_fg_path)
 
     elif dataset == "visa":
-        final_root = "data/VisA"
+        final_root = os.path.join(_get_data_dir(), "VisA")
         if os.path.exists(final_root):
             print(f"VisA dataset already exists at {final_root}. Skipping download.")
         else:

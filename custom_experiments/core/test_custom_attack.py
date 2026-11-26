@@ -17,8 +17,7 @@ from apgd_l1_patchguard import apgd_l1_attack_patchguard
 from apgd_l2_patchguard import apgd_l2_attack_patchguard
 from apgd_linf_patchguard import apgd_linf_attack_patchguard
 
-# <repo>/custom_experiments/saved_samples (was a hardcoded Project_Patch path)
-SAVED_SAMPLES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "saved_samples")
+from config import SAVED_SAMPLES_DIR
 
 def test_custom_attack(model, test_loader, device, args):
     model.eval()

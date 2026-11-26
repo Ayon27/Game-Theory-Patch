@@ -5,33 +5,44 @@ import datetime
 import sys
 import re
 
-# Directory configurations (relative to this repository, not hardcoded to Project_Patch)
+# Directory configurations loaded from project root .env (single source of truth)
 WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PATCHGUARD_DIR = os.path.join(WORKSPACE_DIR, "patchguard")
 CUSTOM_EXP_DIR = os.path.join(WORKSPACE_DIR, "custom_experiments")
 RESULTS_DIR    = os.path.join(WORKSPACE_DIR, "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
+def _load_project_env(env_path):
+    env = {}
+    if not os.path.isfile(env_path):
+        return env
+    with open(env_path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+_ENV = _load_project_env(os.path.join(WORKSPACE_DIR, ".env"))
+DATA_ROOT         = _ENV.get("DATA_DIR", os.path.join(WORKSPACE_DIR, "data"))
+WORK_PROJECT_DIR  = _ENV.get("OUTPUT_DIR", WORKSPACE_DIR)
+CKPT_ROOT         = _ENV.get("CHECKPOINTS_DIR", os.path.join(CUSTOM_EXP_DIR, "checkpoints"))
+SAVED_SAMPLES_DIR = _ENV.get("SAVED_SAMPLES_DIR", os.path.join(CUSTOM_EXP_DIR, "saved_samples"))
+LOGS_ROOT         = _ENV.get("LOGS_DIR", os.path.join(WORKSPACE_DIR, "logs"))
+
 # Dataset selection: PP_DATASET=visa (default) or PP_DATASET=mvtec.
-# PP_DATASET_DIR overrides the dataset root (default: data/VisA or data/MVTec at repository root).
+# PP_DATASET_DIR overrides the dataset root (default: <DATA_DIR>/<VisA|MVTec> from .env).
 DATASET = os.environ.get("PP_DATASET", "visa").lower()
 _DATASET_FOLDERS = {"visa": "VisA", "mvtec": "MVTec"}
 if DATASET not in _DATASET_FOLDERS:
     raise ValueError(f"PP_DATASET must be one of {list(_DATASET_FOLDERS)}, got '{DATASET}'")
 
-_default_workspace_data = os.path.join(WORKSPACE_DIR, "data", _DATASET_FOLDERS[DATASET])
-_default_patchguard_data = os.path.join(PATCHGUARD_DIR, "data", _DATASET_FOLDERS[DATASET])
-if os.path.exists(_default_workspace_data):
-    _default_dataset_dir = _default_workspace_data
-elif os.path.exists(_default_patchguard_data):
-    _default_dataset_dir = _default_patchguard_data
-else:
-    _default_dataset_dir = _default_workspace_data
+DATASET_DIR = os.environ.get("PP_DATASET_DIR", os.path.join(DATA_ROOT, _DATASET_FOLDERS[DATASET]))
 
-DATASET_DIR = os.environ.get("PP_DATASET_DIR", _default_dataset_dir)
-
-# Logs are kept per dataset so VisA and MVTec runs do not overwrite each other.
-LOGS_DIR = os.path.join(CUSTOM_EXP_DIR, "logs", DATASET)
+# Logs are kept per dataset under LOGS_DIR from .env.
+LOGS_DIR = os.path.join(LOGS_ROOT, "custom_experiments", DATASET)
 # Centralized settings
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 64))
 EPOCHS = 300
@@ -53,7 +64,7 @@ RAMP_STEP_TRAIN = int(os.environ.get("RAMP_STEP_TRAIN", 10))
 #   checkpoints/adversarial/ramp
 #   checkpoints/clean/trades
 #   checkpoints/clean/ramp
-CKPT_DIR = os.path.join(CUSTOM_EXP_DIR, "checkpoints")
+CKPT_DIR = CKPT_ROOT
 
 def get_ckpt_dir(mode="adversarial", method="trades", eps=None):
     """
@@ -134,7 +145,7 @@ def run_command(cmd, log_file, cwd=PATCHGUARD_DIR):
     python_bin = sys.executable
     if cmd.startswith("python "):
         cmd = f"{python_bin} " + cmd[7:]
-    full_cmd = f"(module load conda/latest 2>/dev/null && conda activate torch311 2>/dev/null || true) && {cmd}"
+    full_cmd = cmd
     
     process = subprocess.Popen(
         full_cmd, 
