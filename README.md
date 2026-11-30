@@ -1,8 +1,5 @@
 # PatchGuard + TRADES
-
-A continuation of Project_Patch (PatchGuard adversarial anomaly detection on VisA / MVTec).
-Everything is identical to Project_Patch except the adversarial training loss: PatchGuard's
-BCE on attacked images is replaced by original TRADES (Zhang et al., 2019), applied to each
+PatchGuard's BCE on attacked images is replaced by the original TRADES (Zhang et al., 2019), applied to each
 of the 256 per-patch classifiers.
 
 See [README_TRADES.md](README_TRADES.md) for the objective, the files that changed, and how
